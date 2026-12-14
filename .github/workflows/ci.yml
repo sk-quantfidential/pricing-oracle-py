@@ -22,7 +22,7 @@ jobs:
           TOKEN: ${{ secrets.CLIENT_GW_CORE_READ_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "::error::Add the Actions secret CLIENT_GW_CORE_READ_TOKEN (read access to client-gw-core-py, coinbase-client-gw-py and deribit-py-ws-gw)"
+            echo "::error::Add the Actions secret CLIENT_GW_CORE_READ_TOKEN (read access to client-gw-core-py)"
             exit 1
           fi
       - name: Install uv
@@ -31,6 +31,19 @@ jobs:
         env:
           TOKEN: ${{ secrets.CLIENT_GW_CORE_READ_TOKEN }}
         run: git config --global url."https://x-access-token:${TOKEN}@github.com/sk-quantfidential/".insteadOf "https://github.com/sk-quantfidential/"
+      - name: Let uv read the private gateway repos
+        env:
+          TOKEN: ${{ secrets.GATEWAYS_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Add the Actions secret GATEWAYS_READ_TOKEN (read access to coinbase-client-gw-py and deribit-py-ws-gw)"
+            exit 1
+          fi
+          # The longest matching insteadOf wins, so these two repos use this token and the rest use the core token.
+          for repo in coinbase-client-gw-py deribit-py-ws-gw; do
+            git config --global url."https://x-access-token:${TOKEN}@github.com/sk-quantfidential/${repo}".insteadOf \
+              "https://github.com/sk-quantfidential/${repo}"
+          done
       - run: uv sync --locked
       - run: uv run ruff check src tests
       - run: uv run ruff format --check src tests
