@@ -19,9 +19,9 @@ dependencies = [
 
 [tool.uv.sources]
 coinbase-client-gw = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py", rev = "67b44ea684009014b7ab6874f3e7d15ad8ad0bac" }
-# Pinned to the open gateway PRs this service needs (Coinbase on main since #3 merged; Deribit #3, OKX #6); move to main after merge.
+# Pinned to the open gateway PRs this service needs (Coinbase and OKX on main; Deribit #3 still open); move to main after merge.
 deribit-client-gw = { git = "https://github.com/sk-quantfidential/deribit-py-ws-gw", rev = "7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5" }
-okx-client-gw = { git = "https://github.com/sk-quantfidential/okx-client-gw-py", rev = "b6b9786be46040f5357977cd4d17a8bb538413e0" }
+okx-client-gw = { git = "https://github.com/sk-quantfidential/okx-client-gw-py", rev = "7fefcba4a9211a560f51f1513cb8d940013632be" }
 client-gw-core = { git = "https://github.com/sk-quantfidential/client-gw-core-py", rev = "8ee9ed9" }
 
 [dependency-groups]

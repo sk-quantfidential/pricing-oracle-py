@@ -384,7 +384,7 @@ wheels = [
 [[package]]
 name = "okx-client-gw"
 version = "0.1.0"
-source = { git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=b6b9786be46040f5357977cd4d17a8bb538413e0#b6b9786be46040f5357977cd4d17a8bb538413e0" }
+source = { git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be#7fefcba4a9211a560f51f1513cb8d940013632be" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "pydantic" },
@@ -457,7 +457,7 @@ requires-dist = [
     { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=67b44ea684009014b7ab6874f3e7d15ad8ad0bac" },
     { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5" },
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=b6b9786be46040f5357977cd4d17a8bb538413e0" },
+    { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "uvicorn", specifier = ">=0.32" },
 ]
