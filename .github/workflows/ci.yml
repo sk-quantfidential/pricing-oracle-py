@@ -22,7 +22,7 @@ jobs:
           TOKEN: ${{ secrets.CLIENT_GW_CORE_READ_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "::error::Add the Actions secret CLIENT_GW_CORE_READ_TOKEN (read access to client-gw-core-py and coinbase-client-gw-py)"
+            echo "::error::Add the Actions secret CLIENT_GW_CORE_READ_TOKEN (read access to client-gw-core-py, coinbase-client-gw-py and deribit-py-ws-gw)"
             exit 1
           fi
       - name: Install uv

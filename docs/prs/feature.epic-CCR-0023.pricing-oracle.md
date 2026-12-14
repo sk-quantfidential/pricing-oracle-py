@@ -16,9 +16,9 @@ TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.1.0 and the
 
 ## Depends on
 
-- coinbase-client-gw-py (new repo), deribit-py-ws-gw PR #3 (Decimal prices), okx-client-gw-py PR #6 (UTC times).
-  The two gateway pins move to `main` after those merge.
-- Actions secret `CLIENT_GW_CORE_READ_TOKEN` for the private client-gw-core dependency.
+- coinbase-client-gw-py PR #3 (market-data gateway), deribit-py-ws-gw PR #3 (Decimal prices), okx-client-gw-py PR #6 (UTC times).
+  The three gateway pins move to `main` after those merge.
+- Actions secret `CLIENT_GW_CORE_READ_TOKEN` with read access to the private client-gw-core-py, coinbase-client-gw-py and deribit-py-ws-gw.
 
 ## Testing
 

@@ -134,27 +134,11 @@ dependencies = [
 [[package]]
 name = "coinbase-client-gw"
 version = "0.1.0"
-source = { editable = "../coinbase-client-gw-py" }
+source = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=e2e79c9e3f0fb1501d920a0f70aac0f4e97aaba9#e2e79c9e3f0fb1501d920a0f70aac0f4e97aaba9" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "httpx" },
     { name = "websockets" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "client-gw-core", git = "https://github.com/sk-quantfidential/client-gw-core-py?rev=8ee9ed9" },
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "websockets", specifier = ">=14.1" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = ">=1.13" },
-    { name = "pytest", specifier = ">=8.3" },
-    { name = "pytest-asyncio", specifier = ">=0.25" },
-    { name = "respx", specifier = ">=0.22" },
-    { name = "ruff", specifier = ">=0.8" },
 ]
 
 [[package]]
@@ -470,7 +454,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "coinbase-client-gw", editable = "../coinbase-client-gw-py" },
+    { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=e2e79c9e3f0fb1501d920a0f70aac0f4e97aaba9" },
     { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=b6b9786be46040f5357977cd4d17a8bb538413e0" },
