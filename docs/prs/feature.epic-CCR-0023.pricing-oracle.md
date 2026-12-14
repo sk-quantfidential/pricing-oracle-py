@@ -16,8 +16,7 @@ TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.1.0 and the
 
 ## Depends on
 
-- coinbase-client-gw-py and okx-client-gw-py main (PRs merged), deribit-py-ws-gw PR #3 (Decimal prices).
-  The Deribit pin moves to `main` after those merge.
+- coinbase-client-gw-py, okx-client-gw-py and deribit-py-ws-gw, each pinned to a commit on `main` (their PRs merged).
 - Actions secrets `CLIENT_GW_CORE_READ_TOKEN` (read client-gw-core-py) and `GATEWAYS_READ_TOKEN` (read coinbase-client-gw-py and deribit-py-ws-gw). OKX is public.
 
 ## Testing

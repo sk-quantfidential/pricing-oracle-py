@@ -153,7 +153,7 @@ wheels = [
 [[package]]
 name = "deribit-client-gw"
 version = "0.2.0"
-source = { git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5#7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5" }
+source = { git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=8e2478652f90da6f5e63b21ed0d747ea03474e7c#8e2478652f90da6f5e63b21ed0d747ea03474e7c" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "pydantic" },
@@ -455,7 +455,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=67b44ea684009014b7ab6874f3e7d15ad8ad0bac" },
-    { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=7f4cb8b4c6718d49a88f04923eea3aaf710b3ad5" },
+    { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=8e2478652f90da6f5e63b21ed0d747ea03474e7c" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be" },
     { name = "pydantic-settings", specifier = ">=2.6" },
