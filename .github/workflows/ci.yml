@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check for the client-gw-core read token
+        id: token
+        env:
+          TOKEN: ${{ secrets.CLIENT_GW_CORE_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Add the Actions secret CLIENT_GW_CORE_READ_TOKEN (read access to client-gw-core-py)"
+            exit 1
+          fi
+      - name: Install uv
+        run: python3 -m pip install --user "uv==0.11.*"
+      - name: Let uv read the private client-gw-core repo
+        env:
+          TOKEN: ${{ secrets.CLIENT_GW_CORE_READ_TOKEN }}
+        run: git config --global url."https://x-access-token:${TOKEN}@github.com/sk-quantfidential/".insteadOf "https://github.com/sk-quantfidential/"
+      - name: Let uv read the private gateway repos
+        env:
+          TOKEN: ${{ secrets.GATEWAYS_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Add the Actions secret GATEWAYS_READ_TOKEN (read access to coinbase-client-gw-py and deribit-py-ws-gw)"
+            exit 1
+          fi
+          # The longest matching insteadOf wins, so these two repos use this token and the rest use the core token.
+          for repo in coinbase-client-gw-py deribit-py-ws-gw; do
+            git config --global url."https://x-access-token:${TOKEN}@github.com/sk-quantfidential/${repo}".insteadOf \
+              "https://github.com/sk-quantfidential/${repo}"
+          done
+      - run: uv sync --locked
+      - run: uv run ruff check src tests
+      - run: uv run ruff format --check src tests
+      - run: uv run mypy
+      - run: uv run pytest -q
