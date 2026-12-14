@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import ssl
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import cast
 
 import uvicorn
+from deribit_client_gw.adapters.websocket.exchange import DeribitWsClient
+from deribit_client_gw.presentation.market_data_service import DeribitMarketDataService
+from okx_client_gw.adapters.http.okx_http_client import OkxHttpClient
+from okx_client_gw.adapters.websocket.okx_ws_client import OkxWsClient
+from okx_client_gw.application.services.market_service import MarketDataService as OkxMarketDataService
+from okx_client_gw.application.services.streaming_service import StreamingService as OkxStreamingService
+from okx_client_gw.domain.enums import Bar
+from okx_client_gw.ports.http_client import OkxHttpClientProtocol
 
 from .adapters.clock import SystemClock
 from .adapters.coinbase import CoinbaseCandleFeed, CoinbaseQuoteFeed
+from .adapters.deribit import DeribitIndexQuoteFeed
+from .adapters.okx import OkxCandleFeed, OkxQuoteFeed
 from .adapters.sqlite_store import SqliteCandleStore
 from .application.event_path import PricePublisher
 from .application.historic_path import HistoricService
@@ -15,6 +28,29 @@ from .application.ports import CandleFeed, QuoteFeed
 from .config import Settings
 from .domain.prices import PricePolicy, Source, SourceHierarchy
 from .presentation.app import Container, create_app
+
+
+@asynccontextmanager
+async def _deribit() -> AsyncIterator[DeribitMarketDataService]:
+    client = DeribitWsClient()
+    async with client:
+        yield DeribitMarketDataService(api_dispatcher=client)
+
+
+@asynccontextmanager
+async def _okx_candles() -> AsyncIterator[OkxMarketDataService]:
+    client = OkxHttpClient()
+    async with client:
+        # OkxHttpClient inherits request/get from client-gw-core with **kwargs signatures, which mypy will not
+        # match to the gateway's own OkxHttpClientProtocol. The calls MarketDataService makes are supported.
+        yield OkxMarketDataService(cast("OkxHttpClientProtocol", client))
+
+
+@asynccontextmanager
+async def _okx_tickers() -> AsyncIterator[OkxStreamingService]:
+    client = OkxWsClient()
+    async with client:
+        yield OkxStreamingService(client)
 
 
 def main() -> None:
@@ -25,6 +61,12 @@ def main() -> None:
     if settings.enable_coinbase:
         candle_feeds[Source.COINBASE] = CoinbaseCandleFeed()
         quote_feeds.append(CoinbaseQuoteFeed())
+    if settings.enable_deribit:
+        # Event path only: the index has no candle history of its own (Deribit candles deferred).
+        quote_feeds.append(DeribitIndexQuoteFeed(_deribit))
+    if settings.enable_okx:
+        candle_feeds[Source.OKX] = OkxCandleFeed(_okx_candles, bar_type=Bar)
+        quote_feeds.append(OkxQuoteFeed(_okx_tickers))
     container = Container(
         publisher=PricePublisher(hierarchy, policy, clock),
         historic=HistoricService(candle_feeds, SqliteCandleStore(settings.candle_db_path), hierarchy, clock, policy),

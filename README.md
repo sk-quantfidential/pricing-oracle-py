@@ -20,13 +20,19 @@ callers without a certificate from the configured CA.
 
 ## Sources in this version
 
-Coinbase (candles and ticker) through coinbase-client-gw. Deribit and OKX adapters follow in the same milestone;
-Yahoo (H2 trad-fi) after that.
+- Coinbase: candles (historic primary) and ticker (event, third) through coinbase-client-gw.
+- Deribit: index price (event primary), polled once a second through deribit-client-gw. Deribit candles are deferred.
+- OKX: confirmed USDT spot candles (historic, third; daily bars use `1Dutc`) and tickers (event, second) through
+  okx-client-gw. USDT is read as USD.
+- Yahoo (H2 trad-fi) follows in yahoo-client-gw-py.
+
+The Deribit and OKX gateways are pinned to their fix commits (Decimal prices, UTC-aware times); move the pins to
+`main` once those PRs merge.
 
 ## Configuration
 
 `PO_ENVIRONMENT`, `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
-`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_INGEST_INTERVAL_SECONDS`. No API keys: market data is public.
+`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_INGEST_INTERVAL_SECONDS`. No API keys: market data is public.
 
 ## Development
 

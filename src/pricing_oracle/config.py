@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     tls_key_path: Path | None = None
     client_ca_path: Path | None = None
     enable_coinbase: bool = True
+    enable_deribit: bool = True
+    enable_okx: bool = True
     ingest_interval_seconds: int = 3600
 
     @model_validator(mode="after")
