@@ -5,8 +5,10 @@ from __future__ import annotations
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .domain.tradfi import DEFAULT_INSTRUMENTS
 
 
 class Environment(StrEnum):
@@ -29,6 +31,10 @@ class Settings(BaseSettings):
     enable_coinbase: bool = True
     enable_deribit: bool = True
     enable_okx: bool = True
+    # Yahoo trad-fi series (H2). Not a licensed feed: demonstration use only (contract §5).
+    enable_yahoo: bool = True
+    # Allowlist of Yahoo symbols and their currency, a Reference Data stand-in. JSON, e.g. {"IBIT": "USD"}.
+    tradfi_instruments: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_INSTRUMENTS))
     ingest_interval_seconds: int = 3600
 
     @model_validator(mode="after")

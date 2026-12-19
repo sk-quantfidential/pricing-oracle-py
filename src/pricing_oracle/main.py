@@ -22,9 +22,11 @@ from .adapters.coinbase import CoinbaseCandleFeed, CoinbaseQuoteFeed
 from .adapters.deribit import DeribitIndexQuoteFeed
 from .adapters.okx import OkxCandleFeed, OkxQuoteFeed
 from .adapters.sqlite_store import SqliteCandleStore
+from .adapters.yahoo import YahooTradFiFeed
 from .application.event_path import PricePublisher
 from .application.historic_path import HistoricService
 from .application.ports import CandleFeed, QuoteFeed
+from .application.tradfi_path import TradFiService
 from .config import Settings
 from .domain.prices import PricePolicy, Source, SourceHierarchy
 from .presentation.app import Container, create_app
@@ -67,9 +69,14 @@ def main() -> None:
     if settings.enable_okx:
         candle_feeds[Source.OKX] = OkxCandleFeed(_okx_candles, bar_type=Bar)
         quote_feeds.append(OkxQuoteFeed(_okx_tickers))
+    store = SqliteCandleStore(settings.candle_db_path)
+    tradfi = (
+        TradFiService(YahooTradFiFeed(), store, clock, settings.tradfi_instruments) if settings.enable_yahoo else None
+    )
     container = Container(
         publisher=PricePublisher(hierarchy, policy, clock),
-        historic=HistoricService(candle_feeds, SqliteCandleStore(settings.candle_db_path), hierarchy, clock, policy),
+        historic=HistoricService(candle_feeds, store, hierarchy, clock, policy),
+        tradfi=tradfi,
         quote_feeds=quote_feeds,
         ingest_interval_seconds=settings.ingest_interval_seconds,
     )

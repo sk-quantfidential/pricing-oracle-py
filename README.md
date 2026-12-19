@@ -24,15 +24,17 @@ callers without a certificate from the configured CA.
 - Deribit: index price (event primary), polled once a second through deribit-client-gw. Deribit candles are deferred.
 - OKX: confirmed USDT spot candles (historic, third; daily bars use `1Dutc`) and tickers (event, second) through
   okx-client-gw. USDT is read as USD.
-- Yahoo (H2 trad-fi) follows in yahoo-client-gw-py.
+- Yahoo: daily trad-fi bars (H2, `GET /v1/tradfi-series`) through yfinance-client-gw, for the allowlist in
+  `PO_TRADFI_INSTRUMENTS` (JSON symbol to currency). Missing NYSE sessions are gaps. Not a licensed feed:
+  demonstration use only.
 
-The Deribit and OKX gateways are pinned to their fix commits (Decimal prices, UTC-aware times); move the pins to
-`main` once those PRs merge.
+Gateways are pinned to commits on their main branches.
 
 ## Configuration
 
 `PO_ENVIRONMENT`, `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
-`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_INGEST_INTERVAL_SECONDS`. No API keys: market data is public.
+`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_ENABLE_YAHOO`,
+`PO_TRADFI_INSTRUMENTS`, `PO_INGEST_INTERVAL_SECONDS`. No API keys: market data is public.
 
 ## Development
 
