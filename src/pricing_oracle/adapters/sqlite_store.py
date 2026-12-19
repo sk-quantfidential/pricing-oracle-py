@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path as FsPath
 
 from ..domain.candles import Candle, GapReason, Interval, MissingBar
 from ..domain.prices import Asset, Source
+from ..domain.tradfi import TradFiCandle
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS candles (
@@ -21,6 +22,15 @@ CREATE TABLE IF NOT EXISTS candles (
 CREATE TRIGGER IF NOT EXISTS candles_no_update BEFORE UPDATE ON candles
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS candles_no_delete BEFORE DELETE ON candles
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TABLE IF NOT EXISTS tradfi_candles (
+    instrument TEXT NOT NULL, session TEXT NOT NULL, version INTEGER NOT NULL,
+    open TEXT, high TEXT, low TEXT, close TEXT, volume TEXT, source TEXT, gap_reason TEXT, stored_at TEXT NOT NULL,
+    PRIMARY KEY (instrument, session, version)
+);
+CREATE TRIGGER IF NOT EXISTS tradfi_no_update BEFORE UPDATE ON tradfi_candles
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS tradfi_no_delete BEFORE DELETE ON tradfi_candles
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TABLE IF NOT EXISTS missing_bars (
     asset TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL, first_seen TEXT NOT NULL,
@@ -157,3 +167,90 @@ class SqliteCandleStore:
                 "DELETE FROM missing_bars WHERE asset=? AND interval=? AND period_start=?",
                 (bar.asset.value, bar.interval.value, bar.period_start.isoformat()),
             )
+
+    # Trad-fi daily candles (H2), keyed by instrument and session date.
+
+    async def put_tradfi(self, candle: TradFiCandle) -> TradFiCandle | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._put_tradfi, candle)
+
+    def _put_tradfi(self, candle: TradFiCandle) -> TradFiCandle | None:
+        key = (candle.instrument, candle.session.isoformat())
+        row = self._conn.execute(
+            f"SELECT {_TRADFI_COLUMNS} FROM tradfi_candles WHERE instrument=? AND session=? "  # noqa: S608
+            "ORDER BY version DESC LIMIT 1",
+            key,
+        ).fetchone()
+        current = None if row is None else _row_to_tradfi(row)
+        if current is not None and current.same_bar(candle):
+            return None
+        stored = TradFiCandle(
+            candle.instrument,
+            candle.session,
+            candle.open,
+            candle.high,
+            candle.low,
+            candle.close,
+            candle.volume,
+            candle.source,
+            candle.gap_reason,
+            version=1 if current is None else current.version + 1,
+        )
+        self._conn.execute(
+            "INSERT INTO tradfi_candles VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                *key,
+                stored.version,
+                _txt(stored.open),
+                _txt(stored.high),
+                _txt(stored.low),
+                _txt(stored.close),
+                _txt(stored.volume),
+                None if stored.source is None else stored.source.value,
+                None if stored.gap_reason is None else stored.gap_reason.value,
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+        return stored
+
+    async def latest_tradfi(self, instrument: str, first: date, last: date) -> list[TradFiCandle]:
+        async with self._lock:
+            return await asyncio.to_thread(self._latest_tradfi, instrument, first, last)
+
+    def _latest_tradfi(self, instrument: str, first: date, last: date) -> list[TradFiCandle]:
+        rows = self._conn.execute(
+            f"SELECT {_TRADFI_COLUMNS} FROM tradfi_candles t WHERE instrument=? AND session BETWEEN ? AND ? "  # noqa: S608
+            "AND version = (SELECT MAX(version) FROM tradfi_candles u "
+            "WHERE u.instrument = t.instrument AND u.session = t.session) ORDER BY session",
+            (instrument, first.isoformat(), last.isoformat()),
+        ).fetchall()
+        return [_row_to_tradfi(r) for r in rows]
+
+    async def last_tradfi_session(self, instrument: str) -> date | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._last_tradfi_session, instrument)
+
+    def _last_tradfi_session(self, instrument: str) -> date | None:
+        row = self._conn.execute(
+            "SELECT MAX(session) FROM tradfi_candles WHERE instrument=? AND gap_reason IS NULL", (instrument,)
+        ).fetchone()
+        return None if row is None or row[0] is None else date.fromisoformat(str(row[0]))
+
+
+_TRADFI_COLUMNS = "instrument, session, version, open, high, low, close, volume, source, gap_reason"
+
+
+def _row_to_tradfi(row: tuple[object, ...]) -> TradFiCandle:
+    instrument, session, version, o, h, low, c, v, source, gap_reason = row
+    return TradFiCandle(
+        instrument=str(instrument),
+        session=date.fromisoformat(str(session)),
+        open=_dec(o if o is None else str(o)),
+        high=_dec(h if h is None else str(h)),
+        low=_dec(low if low is None else str(low)),
+        close=_dec(c if c is None else str(c)),
+        volume=_dec(v if v is None else str(v)),
+        source=None if source is None else Source(str(source)),
+        gap_reason=None if gap_reason is None else GapReason(str(gap_reason)),
+        version=int(str(version)),
+    )

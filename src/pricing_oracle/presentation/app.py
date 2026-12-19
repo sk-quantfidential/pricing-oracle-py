@@ -1,4 +1,4 @@
-"""HTTP interface: H1 price series, E1 price updates as server-sent events, health."""
+"""HTTP interface: H1 price series, H2 trad-fi series, E1 price updates as server-sent events, health."""
 
 from __future__ import annotations
 
@@ -21,8 +21,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ..application.event_path import PricePublisher
 from ..application.historic_path import HistoricService, RangeTooLong, Series, SourceUnavailable
 from ..application.ports import QuoteFeed
+from ..application.tradfi_path import TradFiSeries, TradFiService, UnknownInstrument
 from ..domain.candles import Candle, Interval
 from ..domain.prices import Asset, PriceUpdated
+from ..domain.tradfi import TradFiCandle
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ class Container:
     )
     ingest_interval_seconds: float = 3600.0
     run_background: bool = True
+    tradfi: TradFiService | None = None
 
 
 def _ts(value: datetime | None) -> str | None:
@@ -74,6 +77,33 @@ def series_json(series: Series) -> dict[str, Any]:
         "asset": series.asset.value,
         "interval": series.interval.value,
         "candles": [candle_json(c) for c in series.candles],
+        "latest_event_time": _ts(series.latest_event_time),
+        "stale": series.stale,
+    }
+
+
+def tradfi_candle_json(candle: TradFiCandle) -> dict[str, Any]:
+    return {
+        "period_start": _ts(candle.period_start),
+        "open": _dec(candle.open),
+        "high": _dec(candle.high),
+        "low": _dec(candle.low),
+        "close": _dec(candle.close),
+        "volume": _dec(candle.volume),
+        "source": None if candle.source is None else candle.source.value,
+        "backfilled": False,
+        "is_gap": candle.is_gap,
+        "gap_reason": None if candle.gap_reason is None else candle.gap_reason.value,
+    }
+
+
+def tradfi_series_json(series: TradFiSeries) -> dict[str, Any]:
+    return {
+        "instrument": series.instrument,
+        "interval": "1d",
+        "currency": series.currency,
+        "source": "yahoo",
+        "candles": [tradfi_candle_json(c) for c in series.candles],
         "latest_event_time": _ts(series.latest_event_time),
         "stale": series.stale,
     }
@@ -132,6 +162,12 @@ async def _ingest_forever(container: Container) -> None:
                     await container.historic.catch_up(asset, interval, container.history_start[interval])
                 except Exception:
                     log.exception("ingest failed for %s %s", asset, interval)
+        if container.tradfi is not None:
+            for instrument in container.tradfi.instruments:
+                try:
+                    await container.tradfi.ingest(instrument)
+                except Exception:
+                    log.exception("trad-fi ingest failed for %s", instrument)
         await asyncio.sleep(container.ingest_interval_seconds)
 
 
@@ -232,6 +268,56 @@ def create_app(container: Container) -> FastAPI:
         except SourceUnavailable as exc:
             raise OracleError(503, "DEPENDENCY_UNAVAILABLE", str(exc), psas_op=PSAS_SERIES, retryable=True) from exc
         return JSONResponse(series_json(series))
+
+    @app.get("/v1/tradfi-series")
+    async def tradfi_series(request: Request) -> JSONResponse:
+        if container.tradfi is None:
+            raise OracleError(503, "DEPENDENCY_UNAVAILABLE", "Trad-fi series are not enabled", psas_op=PSAS_SERIES)
+        params = request.query_params
+        violations: list[tuple[str, str]] = [
+            (n, "Not accepted by this contract") for n in params if n not in {"instrument", "interval", "from", "to"}
+        ]
+        instrument = params.get("instrument", "")
+        if not instrument:
+            violations.append(("instrument", "Required"))
+        if params.get("interval", "") != "1d":
+            violations.append(("interval", "Only 1d in this version"))
+        moments: dict[str, datetime] = {}
+        for name in ("from", "to"):
+            raw = params.get(name)
+            if raw is None:
+                if name == "from":
+                    violations.append(("from", "Required"))
+                continue
+            try:
+                moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if moment.tzinfo is None:
+                    raise ValueError
+            except ValueError:
+                violations.append((name, "An ISO 8601 time with a UTC offset"))
+                continue
+            moments[name] = moment
+        if violations or "from" not in moments:
+            raise OracleError(
+                400, "INVALID_REQUEST", "Invalid trad-fi series request", psas_op=PSAS_SERIES, violations=violations
+            )
+        try:
+            series = await container.tradfi.series(instrument, moments["from"], moments.get("to"))
+        except UnknownInstrument as exc:
+            raise OracleError(
+                400, "INVALID_REQUEST", str(exc), psas_op=PSAS_SERIES, violations=[("instrument", str(exc))]
+            ) from exc
+        except RangeTooLong as exc:
+            raise OracleError(
+                400, "INVALID_REQUEST", str(exc), psas_op=PSAS_SERIES, violations=[("to", str(exc))]
+            ) from exc
+        except ValueError as exc:
+            raise OracleError(
+                400, "INVALID_REQUEST", str(exc), psas_op=PSAS_SERIES, violations=[("from", str(exc))]
+            ) from exc
+        except SourceUnavailable as exc:
+            raise OracleError(503, "DEPENDENCY_UNAVAILABLE", str(exc), psas_op=PSAS_SERIES, retryable=True) from exc
+        return JSONResponse(tradfi_series_json(series))
 
     @app.get("/v1/price-updates")
     async def price_updates() -> StreamingResponse:
