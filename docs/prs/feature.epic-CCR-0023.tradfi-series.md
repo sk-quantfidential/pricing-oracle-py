@@ -18,7 +18,7 @@ Serves H2 `GetTradFiSeries` from TSE delivery paths contract v0.2.1 and oracle s
 
 ## Depends on
 
-- yfinance-client-gw-py PR #1, pinned by commit; move to `main` after merge.
+- yfinance-client-gw-py, pinned to a commit on `main` (PR #1 merged).
 - Actions secret `GATEWAYS_READ_TOKEN` must also read yfinance-client-gw-py.
 
 ## Testing

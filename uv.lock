@@ -461,7 +461,7 @@ requires-dist = [
     { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "uvicorn", specifier = ">=0.32" },
-    { name = "yfinance-client-gw", git = "https://github.com/sk-quantfidential/yfinance-client-gw-py?rev=370f03774a2b7a922afd9bb33f83652f0d360dc1" },
+    { name = "yfinance-client-gw", git = "https://github.com/sk-quantfidential/yfinance-client-gw-py?rev=15b30061cf4728c7e1d5711a32595e8daec09942" },
 ]
 
 [package.metadata.requires-dev]
@@ -831,7 +831,7 @@ wheels = [
 [[package]]
 name = "yfinance-client-gw"
 version = "0.1.0"
-source = { git = "https://github.com/sk-quantfidential/yfinance-client-gw-py?rev=370f03774a2b7a922afd9bb33f83652f0d360dc1#370f03774a2b7a922afd9bb33f83652f0d360dc1" }
+source = { git = "https://github.com/sk-quantfidential/yfinance-client-gw-py?rev=15b30061cf4728c7e1d5711a32595e8daec09942#15b30061cf4728c7e1d5711a32595e8daec09942" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "httpx" },

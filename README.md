@@ -28,7 +28,7 @@ callers without a certificate from the configured CA.
   `PO_TRADFI_INSTRUMENTS` (JSON symbol to currency). Missing NYSE sessions are gaps. Not a licensed feed:
   demonstration use only.
 
-Gateways are pinned to commits; the Yahoo pin moves to `main` once yfinance-client-gw-py PR #1 merges.
+Gateways are pinned to commits on their main branches.
 
 ## Configuration
 
