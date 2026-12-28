@@ -15,7 +15,7 @@ from pricing_oracle.adapters.sqlite_store import SqliteCandleStore
 from pricing_oracle.application.event_path import PricePublisher
 from pricing_oracle.application.historic_path import HistoricService
 from pricing_oracle.application.instruments import InstrumentRegistry
-from pricing_oracle.domain.candles import Interval, SeriesKey
+from pricing_oracle.domain.candles import BarChanged, ChangeReason, Interval, SeriesKey
 from pricing_oracle.domain.catalogue import MarketConfig
 from pricing_oracle.domain.prices import Quote, Source
 from pricing_oracle.presentation.app import Container, _run_background, create_app
@@ -107,7 +107,7 @@ class TestPriceSeries:
             ({"policy": "house", "provider": "coinbase"}, "provider"),
             ({"provider": "kraken"}, "provider"),
             ({"known_at": "2026-12-14T05:00:00"}, "known_at"),
-            ({"include_forming": "true"}, "include_forming"),
+            ({"include_forming": "yes"}, "include_forming"),
             ({"interval": "4h"}, "interval"),
             ({"from": "0001-01-01T00:00:00+14:00"}, "from"),
             ({"to": "9999-12-31T23:59:59-14:00"}, "to"),
@@ -130,6 +130,23 @@ class TestPriceSeries:
         assert [c["is_gap"] for c in body["candles"]] == [False, False, True, False]
         response = client.get("/v1/price-series", params={**base, "provider": "okx"})
         assert (response.status_code, response.json()["error"]) == (422, "SERIES_NOT_OFFERED")
+
+    async def test_act_mdp_24_the_bar_in_progress_is_marked_open(
+        self, parts: tuple[Container, FakeCandleFeed, FakeCandleFeed], client: TestClient, clock: FakeClock
+    ) -> None:
+        await _load(parts[0])
+        clock.advance(minutes=1)
+        params = {"asset": "BTC", "interval": "1h", "from": "2026-12-14T05:00:00Z", "include_forming": "true"}
+        body = client.get("/v1/price-series", params=params).json()
+        assert [c["is_closed"] for c in body["candles"]] == [True] * 4 + [False]
+        last = body["candles"][-1]
+        assert (last["period_start"], last["close"], last["version"], last["recorded_at"]) == (
+            "2026-12-14T09:00:00Z",
+            "123",
+            0,
+            None,
+        )
+        assert body["latest_event_time"] == "2026-12-14T09:00:00Z"
 
     def test_too_many_candles(self, client: TestClient) -> None:
         response = client.get(
@@ -163,9 +180,10 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
     container.publisher.receive(quote(Source.DERIBIT, "95000", seq=1))
     container.publisher.receive(quote(Source.OKX, "97000", seq=1))
     container.publisher.tick()
+    container.publisher.keep_alive_seconds = 0.05  # the client leaves once it has seen one
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
-    events: list[dict[str, Any]] = []
+    events: list[tuple[str, dict[str, Any]]] = []
     status: list[int] = []
 
     async def receive() -> dict[str, Any]:
@@ -175,15 +193,18 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
         if message["type"] == "http.response.start":
             status.append(message["status"])
         elif message.get("body"):
+            if message["body"] == b": keep-alive\n\n":
+                inbox.put_nowait({"type": "http.disconnect"})
+                return
             for frame in message["body"].decode().strip().split("\n\n"):
                 lines = dict(line.split(": ", 1) for line in frame.splitlines())
-                assert lines["event"] == "price"
-                events.append(json.loads(lines["data"]))
-            if len(events) == 1:
+                events.append((lines["event"], json.loads(lines["data"])))
+            if len(events) == 2:
                 container.publisher.receive(quote(Source.DERIBIT, "95100", seq=2))
                 container.publisher.tick()
-            if len(events) >= 2:
-                inbox.put_nowait({"type": "http.disconnect"})
+                container.publisher.bar_changed(
+                    BarChanged("BTC", "house", Interval.HOUR, T0 - HOUR, 1, T0, ChangeReason.CLOSED)
+                )
 
     scope = {
         "type": "http",
@@ -201,7 +222,18 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
     }
     await asyncio.wait_for(app(scope, receive, send), 3)
     assert status == [200]
-    assert events[0] == {
+    assert [name for name, _ in events] == ["config", "price", "bar", "price"]
+    assert events[0][1] == {"config_version": "test"}
+    assert events[2][1] == {
+        "asset": "BTC",
+        "policy": "house",
+        "interval": "1h",
+        "period_start": "2026-12-14T08:00:00Z",
+        "version": 1,
+        "period_end": "2026-12-14T09:00:00Z",
+        "reason": "CLOSED",
+    }
+    assert events[1][1] == {
         "asset": "BTC",
         "policy": "house",
         "policy_version": 1,
@@ -218,7 +250,7 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
         "last_trade_price": None,
         "last_trade_time": None,
     }
-    assert (events[1]["mid"], events[1]["sequence"]) == ("95100", 2)
+    assert (events[3][1]["mid"], events[3][1]["sequence"]) == ("95100", 2)
     assert container.publisher.subscriber_count == 0
 
 

@@ -7,20 +7,59 @@ out-of-order event; without it, consumers would drop live prices until the count
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 
+from ..domain.candles import BarChanged
 from ..domain.catalogue import MarketConfig, PricePolicy
 from ..domain.prices import Asset, PriceUpdated, Quote, Selection, Source, select_price
 from .ports import Clock, QuoteFeed
 
 log = logging.getLogger(__name__)
 
-SUBSCRIBER_BUFFER = 256
+# Bar changes that may wait for one subscriber.
+BAR_CHANGES_KEPT = 256
+# A stream with nothing to say says so this often, so a consumer can tell a quiet oracle from a lost one.
+KEEP_ALIVE_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class KeepAlive:
+    pass
+
+
+type StreamEvent = PriceUpdated | BarChanged | KeepAlive
+
+
+class _Subscriber:
+    """What waits for one subscriber. A slow one skips prices, but always gets the newest of each asset and policy,
+    because a quiet market may send no other for a long time. A bar change is never repeated, so one that no longer fits
+    ends the stream; the consumer connects again and reads the bars anew (contract E4)."""
+
+    def __init__(self) -> None:
+        self._prices: dict[tuple[str, Asset], PriceUpdated] = {}
+        self._bars: deque[BarChanged] = deque()
+        self._waiting = asyncio.Event()
+        self.lost_a_bar = False
+
+    def offer(self, event: PriceUpdated | BarChanged) -> None:
+        if isinstance(event, PriceUpdated):
+            self._prices[event.policy, event.asset] = event
+        elif len(self._bars) < BAR_CHANGES_KEPT:
+            self._bars.append(event)
+        else:
+            self.lost_a_bar = True
+        self._waiting.set()
+
+    async def next(self) -> PriceUpdated | BarChanged:
+        await self._waiting.wait()
+        event = self._bars.popleft() if self._bars else self._prices.pop(next(iter(self._prices)))
+        if not self._bars and not self._prices:
+            self._waiting.clear()
+        return event
 
 
 @dataclass
@@ -35,9 +74,10 @@ class PricePublisher:
     config: MarketConfig
     clock: Clock
     stream_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    keep_alive_seconds: float = KEEP_ALIVE_SECONDS
     _latest_quotes: dict[Asset, dict[Source, Quote]] = field(default_factory=dict)
     _published: dict[tuple[str, Asset], PriceUpdated] = field(default_factory=dict)
-    _subscribers: set[asyncio.Queue[PriceUpdated]] = field(default_factory=set)
+    _subscribers: set[_Subscriber] = field(default_factory=set)
     counters: dict[Source, FeedCounters] = field(default_factory=dict)
 
     def receive(self, quote: Quote) -> bool:
@@ -68,15 +108,23 @@ class PricePublisher:
                     now,
                     window=policy.window,
                     divergence=policy.divergence,
+                    display_window=policy.display_window(asset),
                 )
                 if selection is None or not self._changed(policy, asset, selection):
                     continue
                 update = self._update(policy, asset, selection)
                 self._published[policy.policy_id, asset] = update
                 published.append(update)
-                for queue in list(self._subscribers):
-                    _offer(queue, update)
+                self._send(update)
         return published
+
+    def bar_changed(self, change: BarChanged) -> None:
+        """Contract E4, on the same stream as the prices."""
+        self._send(change)
+
+    def _send(self, event: PriceUpdated | BarChanged) -> None:
+        for subscriber in list(self._subscribers):
+            subscriber.offer(event)
 
     def _policies(self) -> list[PricePolicy]:
         now = self.clock.now()
@@ -132,23 +180,28 @@ class PricePublisher:
     def latest(self) -> list[PriceUpdated]:
         """The last events, with age judged now: an old price is stale even if nothing has been published since."""
         now = self.clock.now()
-        windows = {p.policy_id: p.window for p in self._policies()}
+        policies = {p.policy_id: p for p in self._policies()}
         return [
-            replace(u, stale=u.stale or now - u.event_time > windows.get(u.policy, timedelta()))
+            replace(u, stale=u.stale or now - u.event_time > policies[u.policy].display_window(u.asset))
             for u in self._published.values()
         ]
 
-    async def subscribe(self) -> AsyncIterator[PriceUpdated]:
-        """The latest event per asset and policy first, then live events. A slow subscriber loses the oldest."""
-        queue: asyncio.Queue[PriceUpdated] = asyncio.Queue(maxsize=SUBSCRIBER_BUFFER)
+    async def subscribe(self) -> AsyncIterator[StreamEvent]:
+        """The latest price per asset and policy first, then live events. Ends when a bar change was lost."""
+        subscriber = _Subscriber()
         for update in self.latest():
-            _offer(queue, update)
-        self._subscribers.add(queue)
+            subscriber.offer(update)
+        self._subscribers.add(subscriber)
         try:
-            while True:
-                yield await queue.get()
+            while not subscriber.lost_a_bar:
+                try:
+                    event: StreamEvent = await asyncio.wait_for(subscriber.next(), self.keep_alive_seconds)
+                except TimeoutError:
+                    event = KeepAlive()
+                yield event
+            log.warning("a subscriber was too slow and lost a bar change; its stream has ended")
         finally:
-            self._subscribers.discard(queue)
+            self._subscribers.discard(subscriber)
 
     @property
     def subscriber_count(self) -> int:
@@ -178,10 +231,3 @@ class PricePublisher:
                 log.exception("quote feed %s failed; resubscribing", feed.source)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
-
-
-def _offer(queue: asyncio.Queue[PriceUpdated], update: PriceUpdated) -> None:
-    if queue.full():
-        with contextlib.suppress(asyncio.QueueEmpty):
-            queue.get_nowait()
-    queue.put_nowait(update)

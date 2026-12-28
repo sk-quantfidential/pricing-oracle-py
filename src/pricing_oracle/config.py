@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     enable_coinbase: bool = True
     enable_deribit: bool = True
     enable_okx: bool = True
+    # Invented prices under the `synthetic-house` policy, for work without a network. DEVELOPMENT only.
+    enable_synthetic: bool = False
     # Yahoo trad-fi series (H2). Not a licensed feed: demonstration use only (contract §5).
     enable_yahoo: bool = True
     # Allowlist of Yahoo symbols and their currency, a Reference Data stand-in. JSON, e.g. {"IBIT": "USD"}.
@@ -53,6 +55,8 @@ class Settings(BaseSettings):
             self.tls_cert_path and self.tls_key_path and self.client_ca_path
         ):
             raise ValueError("Outside DEVELOPMENT the oracle serves only over mTLS: set the cert, key and client CA")
+        if self.environment is not Environment.DEVELOPMENT and self.enable_synthetic:
+            raise ValueError("Synthetic prices are for DEVELOPMENT only")
         if self.environment is not Environment.DEVELOPMENT and self.market_data_config_path is not None:
             # Changing a price policy takes two people; until Reference Data exists that is the reviewed file (§3).
             raise ValueError("Outside DEVELOPMENT only the asset and policy file shipped with the service is used")

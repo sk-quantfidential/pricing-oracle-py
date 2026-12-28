@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from coinbase_client_gw import CoinbaseCandleClient, CoinbaseTickerStream, Granularity
 
 from ..application.ports import FetchResult
-from ..domain.candles import Interval, SeriesKey
+from ..domain.candles import Candle, Interval, SeriesKey
 from ..domain.prices import Asset, Quote, Source
 from .bars import to_candle
 
@@ -48,6 +48,11 @@ class CoinbaseCandleFeed:
         return FetchResult(
             candles=[c for c in converted.values() if c is not None], missing=sorted([*series.missing, *bad])
         )
+
+    async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
+        start = key.interval.floor(now)
+        found = await self.fetch(key, start, start + key.interval.delta, now)
+        return next(iter(found.candles), None)
 
 
 class CoinbaseQuoteFeed:

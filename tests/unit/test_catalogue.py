@@ -15,7 +15,7 @@ from pricing_oracle.application.instruments import InstrumentRegistry
 from pricing_oracle.domain.catalogue import CollateralStatus, MarketConfig
 from pricing_oracle.domain.prices import Source
 
-from ..conftest import market
+from ..conftest import T0, market
 
 
 class TestShippedFile:
@@ -37,11 +37,19 @@ class TestShippedFile:
         new = {**next(a for a in data["assets"] if a["symbol"] == "XRP"), "symbol": "CBETH", "name": "cbETH"}
         new["instruments"] = [{**new["instruments"][0], "instrument": "CBETH-USD"}]
         data["assets"].append(new)
-        data["policies"][0]["live_providers"]["CBETH"] = ["coinbase"]
-        data["policies"][0]["history_providers"]["CBETH"] = ["coinbase"]
+        data["policies"][-1]["live_providers"]["CBETH"] = ["coinbase"]
+        data["policies"][-1]["history_providers"]["CBETH"] = ["coinbase"]
         path = tmp_path / "market.json"
         path.write_text(json.dumps(data))
         assert InstrumentRegistry(load_market_config(path)).live(Source.COINBASE)["CBETH"] == "CBETH-USD"
+
+    def test_act_acp_09_a_longer_window_for_accepted_collateral_is_refused_at_start(self, tmp_path: Path) -> None:
+        data = load_market_config().model_dump(mode="json")
+        data["policies"][-1]["freshness_seconds_by_asset"]["BTC"] = 300
+        path = tmp_path / "market.json"
+        path.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="longer window"):
+            load_market_config(path)
 
 
 def _edit(change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
@@ -116,3 +124,36 @@ class TestInstruments:
         await registry.refresh()
         assert set(registry.live(Source.COINBASE)) == {"BTC", "ETH"}
         assert checker.calls == 2
+
+
+class TestDisplayWindows:
+    def config(self, symbol: str, seconds: int = 300, effective_from: str = "2026-01-01T00:00:00Z") -> MarketConfig:
+        second = {
+            "version": 2,
+            "effective_from": effective_from,
+            "freshness_seconds_by_asset": {symbol: seconds},
+        }
+        return market(extra_policies=(second,))
+
+    def test_a_window_must_be_longer_and_for_a_known_asset(self) -> None:
+        with pytest.raises(ValueError, match="must be longer"):
+            self.config("XRP", 60)
+        with pytest.raises(ValueError, match="not in the catalogue"):
+            self.config("DOGE")
+
+    @pytest.mark.parametrize("effective_from", ["2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z"])
+    def test_act_acp_09_refused_for_collateral_now_or_later(self, effective_from: str) -> None:
+        self.config("XRP", effective_from=effective_from).check_display_windows(T0)
+        with pytest.raises(ValueError, match="accepted collateral"):
+            self.config("BTC", effective_from=effective_from).check_display_windows(T0)
+
+    def test_act_acp_09_a_superseded_version_is_not_checked(self) -> None:
+        old = {"version": 2, "effective_from": "2026-01-01T00:00:00Z", "freshness_seconds_by_asset": {"BTC": 300}}
+        new = {"version": 3, "effective_from": "2026-02-01T00:00:00Z"}
+        market(extra_policies=(old, new)).check_display_windows(T0)
+
+    def test_the_shipped_windows(self) -> None:
+        [first, second] = load_market_config().policy_versions("house")
+        assert first.freshness_seconds_by_asset == {}
+        assert second.freshness_seconds_by_asset == {"COMP": 1800, "TAO": 300, "STRK": 300, "VVV": 300}
+        assert (second.live_providers, second.history_providers) == (first.live_providers, first.history_providers)

@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
-from pricing_oracle.application.event_path import PricePublisher
-from pricing_oracle.domain.prices import Source
+import pytest
 
-from ..conftest import FakeClock, market, quote
+from pricing_oracle.application.event_path import BAR_CHANGES_KEPT, KeepAlive, PricePublisher
+from pricing_oracle.domain.candles import BarChanged, ChangeReason, Interval
+from pricing_oracle.domain.catalogue import MarketConfig
+from pricing_oracle.domain.prices import PriceUpdated, Source
+
+from ..conftest import HOUR, T0, FakeClock, market, quote
 
 
 def publisher(clock: FakeClock) -> PricePublisher:
@@ -118,9 +122,50 @@ class TestPublishing:
         while received[-1].mid != Decimal(90599):
             received.append(await asyncio.wait_for(anext(feed), 1))
         await feed.aclose()
-        # The buffer holds 256: older events were dropped, the newest arrived.
-        assert len(received) <= 257
-        assert [u.sequence for u in received] == sorted(u.sequence for u in received)
+        assert len(received) == 1  # the ones before it were skipped
+
+    async def test_a_slow_subscriber_still_gets_the_last_price_of_a_quiet_asset(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        feed = pub.subscribe()
+        pending = asyncio.ensure_future(anext(feed))
+        await asyncio.sleep(0)
+        pub.receive(quote(seq=1))
+        pub.receive(quote(mid="3400", asset="ETH", seq=1))
+        pub.tick()
+        await pending
+        for seq in range(2, 600):
+            pub.receive(quote(mid=str(90000 + seq), seq=seq))
+            pub.tick()
+        rest = [await asyncio.wait_for(anext(feed), 1) for _ in range(2)]
+        await feed.aclose()
+        assert {u.asset: u.mid for u in rest if isinstance(u, PriceUpdated)} == {
+            "BTC": Decimal(90599),
+            "ETH": Decimal(3400),
+        }
+
+    async def test_losing_a_bar_change_ends_the_stream(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        feed = pub.subscribe()
+        pending = asyncio.ensure_future(anext(feed))
+        await asyncio.sleep(0)
+        pub.receive(quote(seq=1))
+        pub.tick()
+        await pending
+        for version in range(BAR_CHANGES_KEPT + 1):
+            pub.bar_changed(BarChanged("BTC", "house", Interval.HOUR, T0, version, T0 + HOUR, ChangeReason.REPAIRED))
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(feed), 1)
+        assert pub.subscriber_count == 0
+
+    async def test_a_quiet_stream_says_it_is_there(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        pub.keep_alive_seconds = 0.01
+        feed = pub.subscribe()
+        assert await asyncio.wait_for(anext(feed), 1) == KeepAlive()
+        pub.receive(quote())
+        pub.tick()
+        assert isinstance(await asyncio.wait_for(anext(feed), 1), PriceUpdated)
+        await feed.aclose()
 
 
 class TestPolicies:
@@ -162,3 +207,33 @@ def test_an_old_price_is_stale_even_if_ticking_has_stopped(clock: FakeClock) -> 
     assert [u.stale for u in pub.latest()] == [False]
     clock.advance(minutes=2)
     assert [u.stale for u in pub.latest()] == [True]
+
+
+class TestDisplayWindow:
+    """PP-08: a longer window delays the stale mark and changes nothing else."""
+
+    def config(self) -> MarketConfig:
+        data = market().model_dump(mode="json")
+        data["policies"][0]["live_providers"]["XRP"] = ["okx", "coinbase"]
+        xrp = next(a for a in data["assets"] if a["symbol"] == "XRP")
+        xrp["instruments"].append({**xrp["instruments"][0], "provider": "okx", "instrument": "XRP-okx"})
+        data["policies"][0]["freshness_seconds_by_asset"] = {"XRP": 1800}
+        return MarketConfig.model_validate(data)
+
+    def test_act_acp_08_stale_only_beyond_the_window(self, clock: FakeClock) -> None:
+        pub = PricePublisher(self.config(), clock)
+        pub.receive(quote(Source.COINBASE, "2", asset="XRP"))
+        pub.receive(quote(Source.COINBASE))
+        clock.advance(minutes=29)
+        assert {u.asset: u.stale for u in pub.tick()} == {"XRP": False, "BTC": True}
+        clock.advance(minutes=2)
+        assert {u.asset: u.stale for u in pub.latest()} == {"XRP": True, "BTC": True}
+        assert [(u.asset, u.stale) for u in pub.tick()] == [("XRP", True)]
+
+    def test_act_acp_08_an_old_price_never_hides_a_fresh_one(self, clock: FakeClock) -> None:
+        pub = PricePublisher(self.config(), clock)
+        pub.receive(quote(Source.OKX, "3", asset="XRP"))
+        clock.advance(minutes=2)
+        pub.receive(quote(Source.COINBASE, "2", asset="XRP", at=clock.now()))
+        [update] = pub.tick()
+        assert (update.source, update.stale, update.divergent) == (Source.COINBASE, False, False)

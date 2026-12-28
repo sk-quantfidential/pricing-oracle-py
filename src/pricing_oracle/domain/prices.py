@@ -21,6 +21,7 @@ class Source(StrEnum):
     OKX = "okx"
     COINBASE = "coinbase"
     YAHOO = "yahoo"
+    SYNTHETIC = "synthetic"
 
 
 @dataclass(frozen=True)
@@ -83,18 +84,21 @@ def select_price(
     *,
     window: timedelta,
     divergence: Decimal,
+    display_window: timedelta | None = None,
 ) -> Selection | None:
     """Pick a price from the sources a policy names, in its order (service spec §4).
 
     The highest-ranked fresh source wins. With no fresh source, the most recent known quote is served stale. When the
-    first two fresh sources differ by more than `divergence`, the winner is marked divergent.
+    first two fresh sources differ by more than `divergence`, the winner is marked divergent. A longer
+    `display_window` only delays the stale mark; it never affects which source is chosen (PP-08).
     """
     known = [latest[s] for s in order if s in latest]
     if not known:
         return None
     fresh = [q for q in known if now - q.event_time <= window]
     if not fresh:
-        return Selection(max(known, key=lambda q: q.event_time), stale=True, divergent=False)
+        newest = max(known, key=lambda q: q.event_time)
+        return Selection(newest, stale=now - newest.event_time > (display_window or window), divergent=False)
     winner = fresh[0]
     divergent = False
     if len(fresh) > 1:

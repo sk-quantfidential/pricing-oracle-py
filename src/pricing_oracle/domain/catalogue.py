@@ -17,6 +17,7 @@ from .candles import Interval
 from .prices import Source
 
 HOUSE = "house"
+SYNTHETIC_HOUSE = "synthetic-house"
 
 
 class _Frozen(BaseModel):
@@ -66,6 +67,7 @@ class PricePolicy(_Frozen):
     version: int = Field(ge=1)
     effective_from: AwareDatetime
     freshness_seconds: int = Field(gt=0)
+    freshness_seconds_by_asset: dict[str, int] = Field(default_factory=dict)
     valuation_tolerance_seconds: int = Field(gt=0)
     divergence_pct: Decimal = Field(gt=0)
     live_providers: dict[str, tuple[Source, ...]]
@@ -74,6 +76,10 @@ class PricePolicy(_Frozen):
     @property
     def window(self) -> timedelta:
         return timedelta(seconds=self.freshness_seconds)
+
+    def display_window(self, symbol: str) -> timedelta:
+        """How old a shown price may be before it is marked stale (PP-08). Not for loans or choosing a source."""
+        return timedelta(seconds=self.freshness_seconds_by_asset.get(symbol, self.freshness_seconds))
 
     @property
     def divergence(self) -> Decimal:
@@ -118,7 +124,25 @@ class MarketConfig(_Frozen):
                 raise ValueError(f"The house policy does not price {asset.symbol}")
         return self
 
+    def check_display_windows(self, now: datetime) -> None:
+        """PP-09: from now on, no accepted collateral may have a longer window. Superseded versions are not checked."""
+        accepted = {a.symbol for a in self.assets if a.collateral_status is CollateralStatus.ACCEPTED}
+        for policy_id in self.policy_ids:
+            current = self.policy_at(policy_id, now)
+            for policy in self.policy_versions(policy_id):
+                if policy is not current and policy.effective_from <= now:
+                    continue
+                if longer := sorted(accepted & policy.freshness_seconds_by_asset.keys()):
+                    raise ValueError(
+                        f"{policy_id} v{policy.version} gives accepted collateral a longer window: {longer}"
+                    )
+
     def _check_policy(self, policy: PricePolicy) -> None:
+        for symbol, seconds in policy.freshness_seconds_by_asset.items():
+            if self.asset(symbol) is None:
+                raise ValueError(f"{policy.policy_id} gives {symbol} a window, but it is not in the catalogue")
+            if seconds <= policy.freshness_seconds:
+                raise ValueError(f"{policy.policy_id}: the window for {symbol} must be longer than freshness_seconds")
         for kind, orders in (("live", policy.live_providers), ("history", policy.history_providers)):
             for symbol, order in orders.items():
                 asset = self.asset(symbol)

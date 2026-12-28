@@ -38,6 +38,26 @@ class Interval(StrEnum):
         return moments
 
 
+class ChangeReason(StrEnum):
+    CLOSED = "CLOSED"
+    REPAIRED = "REPAIRED"
+    CORRECTED = "CORRECTED"
+    LOADED = "LOADED"
+
+
+@dataclass(frozen=True)
+class BarChanged:
+    """Contract E4: bars of a curated series were stored. A hint to read them; it carries no prices."""
+
+    asset: Asset
+    policy: str
+    interval: Interval
+    period_start: datetime
+    version: int
+    period_end: datetime
+    reason: ChangeReason
+
+
 class GapReason(StrEnum):
     NO_SOURCE = "no_source"
     VENUE_OUTAGE = "venue_outage"
