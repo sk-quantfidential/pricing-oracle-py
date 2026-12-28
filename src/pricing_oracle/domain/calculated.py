@@ -23,15 +23,16 @@ class SeriesRef:
     interval: Interval
 
 
-def fill(ref: SeriesRef, market: Iterable[Candle], end: datetime) -> list[Candle]:
-    """A candle for each period before `end` that has none in `market`, after the first: flat at the last close."""
+def fill(ref: SeriesRef, market: Iterable[Candle], end: datetime, start: datetime | None = None) -> list[Candle]:
+    """A candle for each period in [`start`, `end`) after the first bar that has none: flat at the last close."""
     filled: list[Candle] = []
     last: Candle | None = None
     bars = sorted(market, key=lambda c: c.period_start)
     for following in [*bars, None]:
         until = end if following is None else following.period_start
         if last is not None:
-            filled += [_flat(ref, last, start) for start in ref.interval.starts(last.period_end, until)]
+            begin = last.period_end if start is None else max(last.period_end, start)
+            filled += [_flat(ref, last, period) for period in ref.interval.starts(begin, min(until, end))]
         last = following
     return filled
 
@@ -54,6 +55,11 @@ def _flat(ref: SeriesRef, last: Candle, start: datetime) -> Candle:
 
 
 def overlay(market: Sequence[Candle], calculated: Sequence[Candle]) -> list[Candle]:
-    """One series: a market bar wherever there is one (CC-04), and a calculated candle elsewhere."""
-    merged = {c.period_start: c for c in calculated} | {c.period_start: c for c in market}
+    """One series: a market bar wherever there is one (CC-04), and a calculated candle elsewhere.
+
+    A gap an earlier version stored among the market bars shows only where nothing was calculated.
+    """
+    merged = {c.period_start: c for c in market if c.is_gap}
+    merged |= {c.period_start: c for c in calculated}
+    merged |= {c.period_start: c for c in market if not c.is_gap}
     return [merged[start] for start in sorted(merged)]

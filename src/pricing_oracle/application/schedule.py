@@ -77,19 +77,25 @@ class HistorySchedule:
             pending = [key for key in pending if not await self._extend(key)]
         for key in self.history.keys(provider):
             await self._check_old_gaps(key)
-            await self.history.recalculate(key)
+            try:
+                await self.history.recalculate(key)
+            except Exception:
+                log.exception("%s %s not calculated again; will retry", key.instrument, key.interval)
 
     async def _check_old_gaps(self, key: SeriesKey) -> None:
         try:
             gaps = await self.history.old_gaps(key)
+            failed: list[tuple[datetime, datetime]] = []
             for start, end in gaps or ():
-                async with self._turn(key.provider):
-                    await self.history.check_gap(key, start, end)
+                try:
+                    async with self._turn(key.provider):
+                        await self.history.check_gap(key, start, end)
+                except SourceUnavailable as exc:
+                    log.warning("an old gap was not checked; will retry: %s", exc)
+                    failed.append((start, end))
             if gaps is not None:
                 async with self._turn(key.provider):
-                    await self.history.gaps_checked(key)
-        except SourceUnavailable as exc:
-            log.warning("old gaps not checked; will retry: %s", exc)
+                    await self.history.gaps_checked(key, failed)
         except Exception:
             log.exception("old gaps of %s %s not checked; will retry", key.instrument, key.interval)
 
@@ -133,6 +139,10 @@ class HistorySchedule:
                 log.warning("missing bars not retried: %s", exc)
             except Exception:
                 log.exception("missing bars of %s %s not retried", key.instrument, key.interval)
+            try:
+                await self.history.settle(key)
+            except Exception:
+                log.exception("late bars of %s %s not filled", key.instrument, key.interval)
 
     async def _catch_up(self, key: SeriesKey, *, retry_newest: bool = False) -> bool:
         """Read up to the newest closed bar. True when that bar has arrived."""

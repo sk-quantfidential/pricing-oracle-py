@@ -11,9 +11,10 @@ from pricing_oracle.adapters.sqlite_store import SqliteCandleStore
 from pricing_oracle.application import historic_path
 from pricing_oracle.application.historic_path import HistoricService
 from pricing_oracle.application.instruments import InstrumentRegistry
+from pricing_oracle.application.ports import LoadState
 from pricing_oracle.domain import calculated
 from pricing_oracle.domain.calculated import ALGORITHM, SeriesRef, fill
-from pricing_oracle.domain.candles import BarChanged, Candle, Interval, SeriesKey
+from pricing_oracle.domain.candles import BarChanged, Candle, GapReason, Interval, SeriesKey
 from pricing_oracle.domain.prices import Source
 
 from ..conftest import HOUR, START, T0, FakeCandleFeed, FakeClock, bar, market
@@ -177,3 +178,28 @@ def test_a_candle_is_market_data_or_calculated_never_both() -> None:
     with pytest.raises(ValueError):
         Candle("BTC", H1, START, *prices, None)
     assert fill(HOUSE, [], T0) == [] and fill(HOUSE, [bar(START)], START - timedelta(hours=1)) == []
+
+
+async def test_a_gap_stored_by_an_earlier_version_is_calculated(store: SqliteCandleStore, clock: FakeClock) -> None:
+    await store.put_curated("house", [Candle.gap("BTC", H1, ALL[2], GapReason.NO_SOURCE)], clock.now())
+    svc = service(store, clock, feed({s: "100" for s in ALL if s != ALL[2]}))
+    await load(svc)
+    assert await shown(svc) == ["100", "100", "100*", "100", "100", "100"]
+
+
+async def test_calculated_candles_follow_a_late_bar_while_another_provider_catches_up(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    coinbase, okx = feed(dict.fromkeys(ALL, "100")), feed(dict.fromkeys(ALL, "100"), Source.OKX)
+    svc = service(store, clock, coinbase, okx)
+    await load(svc)
+    clock.advance(hours=5, minutes=10)
+    await load(svc)
+    assert (await shown(svc))[6:] == ["100*"] * 5
+    # OKX is set back, as after a suspension.
+    key = svc.key(Source.OKX, "BTC", H1)
+    assert key is not None
+    await store.set_load_state(key, LoadState(START, T0, complete=True, gaps_checked=clock.now()))
+    coinbase.hold(T0 + HOUR, close="150")
+    await svc.retry_missing(KEY)
+    assert (await shown(svc))[6:] == ["100*", "150", "150*", "150*", "150*"]

@@ -7,7 +7,8 @@ code: PRO. Programme work uses the plan's epic (for example `epic-CCR-0023`).
 
 - Reads venues only through their market-data gateways (ADR 0005); holds no venue credentials.
 - Prices and sizes are `Decimal`, parsed from JSON text; never float.
-- Never interpolate. Candles are append-only; a change is a new version. Outside DEVELOPMENT serve only over mTLS.
+- Market bars are never interpolated. Calculated candles are kept apart (`calculated_candle_data`), marked, and given only
+  to callers that ask. Candles are append-only; a change is a new version. Outside DEVELOPMENT serve only over mTLS.
 - Specs live in trading-system-ecosystem-specs; change the spec first, then the code.
 
 ## Checks

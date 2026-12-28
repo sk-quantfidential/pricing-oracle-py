@@ -8,10 +8,14 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 
+import pytest
+
 from pricing_oracle.adapters.sqlite_store import SqliteCandleStore
 from pricing_oracle.application.historic_path import HistoricService, HistoryStatus
 from pricing_oracle.application.instruments import InstrumentRegistry
+from pricing_oracle.application.ports import FetchResult
 from pricing_oracle.application.schedule import HistorySchedule
+from pricing_oracle.domain.calculated import SeriesRef
 from pricing_oracle.domain.candles import BarChanged, ChangeReason, Interval, SeriesKey
 from pricing_oracle.domain.catalogue import MarketConfig
 from pricing_oracle.domain.prices import Source
@@ -103,11 +107,18 @@ async def test_older_history_stops_at_the_first_date(store: SqliteCandleStore, c
     history, schedule, _ = plan(store, clock, feed)
     await schedule.load(Source.COINBASE)
     assert (await history.series("BTC", H1, T0 - DAY)).first_available == LISTED
+    feed.reset()
     start = LISTED - 1000 * DAY
-    assert (await history.series("BTC", H1, start, start + DAY)).history_status is HistoryStatus.LOADING
+    for _ in range(3):
+        early = await history.series("BTC", H1, start, start + DAY)
+        assert (early.history_status, early.first_available) == (HistoryStatus.READY, LISTED)
+        await schedule.load(Source.COINBASE)
+    assert feed.calls == 0, "a query that ends before the first date starts no read"
+    start = LISTED - 10 * DAY
+    assert (await history.series("BTC", H1, start, LISTED + DAY)).history_status is HistoryStatus.LOADING
     await schedule.load(Source.COINBASE)
     assert min(btc_hours(feed))[0] == LISTED
-    assert (await history.series("BTC", H1, start, start + DAY)).history_status is HistoryStatus.READY
+    assert (await history.series("BTC", H1, start, LISTED + DAY)).history_status is HistoryStatus.READY
 
 
 async def test_act_mdp_30_a_failure_is_not_an_empty_answer(store: SqliteCandleStore, clock: FakeClock) -> None:
@@ -226,3 +237,126 @@ async def test_a_store_from_before_this_version_is_kept(tmp_path: Path, clock: F
     await schedule.load(Source.COINBASE)
     assert btc_hours(feed) == [(PRELOAD - DAY, PRELOAD)]
     store.close()
+
+
+async def two_providers(
+    store: SqliteCandleStore, clock: FakeClock, first: datetime = LISTED
+) -> tuple[FakeCandleFeed, HistoricService, HistorySchedule, list[BarChanged]]:
+    """Coinbase from `first`, OKX from LISTED and past now, both loaded."""
+    feed, okx = coinbase(first=first), FakeCandleFeed(Source.OKX)
+    okx.hold(*H1.starts(LISTED, T0 + DAY), close="101")
+    history, schedule, told = plan(store, clock, feed, okx)
+    for source in (Source.COINBASE, Source.OKX):
+        await schedule.load(source)
+
+    async def pass_time(seconds: float) -> None:
+        clock.advance(seconds=seconds)
+
+    schedule.sleep = pass_time
+    return feed, history, schedule, told
+
+
+async def test_during_an_outage_the_next_provider_fills_in_without_a_query(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    feed, history, schedule, told = await two_providers(store, clock)
+    feed.fail = True
+    clock.advance(hours=5, minutes=1)
+    told.clear()
+    await schedule._refresh_provider(Source.OKX)
+    await schedule._refresh_provider(Source.COINBASE)
+    late = await store.curated_bars("house", "BTC", H1, T0, T0 + DAY)
+    assert [(c.period_start, c.source) for c in late] == [(T0 + i * HOUR, Source.OKX) for i in range(5)]
+    assert any(e.asset == "BTC" and e.interval is H1 for e in told)
+    # Asking for older history, which cannot be read now, does not hide those bars.
+    wide = await history.series("BTC", H1, PRELOAD - DAY, include_calculated=True)
+    assert (wide.history_status, wide.stale) == (HistoryStatus.LOADING, False)
+    assert wide.candles[-1].period_start == T0 + 4 * HOUR and not any(c.calculated for c in wide.candles)
+
+
+async def test_nothing_is_calculated_where_the_next_provider_has_the_bar(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    feed, history, _, _ = await two_providers(store, clock)
+    feed.fail = True
+    clock.advance(hours=5, minutes=10)
+    okx = history.key(Source.OKX, "BTC", H1)
+    assert okx is not None
+    await history.advance(okx)
+    await history.series("BTC", H1, T0 + 3 * HOUR)
+    assert await store.calculated_bars(SeriesRef("house", "BTC", H1), LISTED, T0 + DAY) == []
+
+
+async def test_older_history_of_the_next_provider_is_loading_too(store: SqliteCandleStore, clock: FakeClock) -> None:
+    listed = PRELOAD - 5 * DAY
+    _, history, schedule, _ = await two_providers(store, clock, listed)
+    assert (await history.series("BTC", H1, LISTED, T0)).history_status is HistoryStatus.LOADING
+    await schedule.load(Source.OKX)
+    half = await history.series("BTC", H1, LISTED, T0, include_calculated=True)
+    assert half.history_status is HistoryStatus.LOADING and not any(c.calculated for c in half.candles)
+    await schedule.load(Source.COINBASE)
+    full = await history.series("BTC", H1, LISTED, T0, include_calculated=True)
+    assert full.history_status is HistoryStatus.READY
+    assert [c.source for c in full.candles] == [
+        Source.OKX if p < listed else Source.COINBASE for p in H1.starts(LISTED, T0)
+    ]
+    assert await store.calculated_bars(SeriesRef("house", "BTC", H1), LISTED, T0) == []
+
+
+async def test_a_first_date_looked_up_in_vain_is_not_looked_up_again(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    feed = coinbase()
+    history, schedule, _ = plan(store, clock, feed)
+    await schedule.load(Source.COINBASE)
+    clock.advance(days=31)
+    await schedule.load(Source.COINBASE)
+    feed.reset()
+    for _ in range(3):
+        early = await history.series("BTC", H1, LISTED - 9 * DAY, LISTED - 8 * DAY)
+        assert early.history_status is HistoryStatus.READY
+        await schedule.load(Source.COINBASE)
+        clock.advance(minutes=1)
+    assert (feed.first_asked, [r for r in btc_hours(feed) if r[0] < PRELOAD]) == (1, [])
+
+
+async def test_only_old_gaps_that_failed_are_asked_for_again(
+    store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holes = [LISTED + DAY, LISTED + 15 * DAY]
+    feed = coinbase(*holes)
+    history, schedule, _ = plan(store, clock, feed, config=market(start=LISTED))
+    await schedule.load(Source.COINBASE)
+    clock.advance(days=31)
+    await history.advance(BTC)
+    feed.reset()
+    answer = feed.fetch
+
+    async def fetch(key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
+        result = await answer(key, start, end, now)
+        if start == holes[1]:
+            raise ConnectionError
+        return result
+
+    monkeypatch.setattr(feed, "fetch", fetch)
+
+    def asked() -> list[datetime]:
+        return [start for start, _ in btc_hours(feed) if start in holes]
+
+    for _ in range(3):
+        await schedule.load(Source.COINBASE)
+    assert asked() == holes
+    clock.advance(hours=1)
+    await schedule.load(Source.COINBASE)
+    assert asked() == [*holes, holes[1]]
+
+
+async def test_a_storage_fault_does_not_end_the_schedule(
+    store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fails(*_: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "outdated_calculations", fails)
+    _, schedule, _ = plan(store, clock, coinbase())
+    await schedule.load(Source.COINBASE)
