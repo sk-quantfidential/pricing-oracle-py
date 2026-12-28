@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     enable_yahoo: bool = True
     # Allowlist of Yahoo symbols and their currency, a Reference Data stand-in. JSON, e.g. {"IBIT": "USD"}.
     tradfi_instruments: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_INSTRUMENTS))
-    # Asset catalogue and price policies; unset = the reviewed file shipped with the service.
+    # Asset catalogue and price policies; unset = the reviewed file shipped with the service. DEVELOPMENT only.
     market_data_config_path: Path | None = None
     # How often history is refreshed, just after a UTC boundary. A divisor of 60, so every hourly close is met.
     refresh_minutes: int = Field(default=60, ge=1, le=60)
@@ -48,9 +48,12 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _mtls_outside_development(self) -> Settings:
+    def _safe_outside_development(self) -> Settings:
         if self.environment is not Environment.DEVELOPMENT and not (
             self.tls_cert_path and self.tls_key_path and self.client_ca_path
         ):
             raise ValueError("Outside DEVELOPMENT the oracle serves only over mTLS: set the cert, key and client CA")
+        if self.environment is not Environment.DEVELOPMENT and self.market_data_config_path is not None:
+            # Changing a price policy takes two people; until Reference Data exists that is the reviewed file (§3).
+            raise ValueError("Outside DEVELOPMENT only the asset and policy file shipped with the service is used")
         return self

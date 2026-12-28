@@ -34,7 +34,6 @@ class HistorySchedule:
     clock: Clock
     every: timedelta = timedelta(hours=1)
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-    after_refresh: Callable[[], Awaitable[None]] | None = None
     _turns: dict[Source, asyncio.Lock] = field(default_factory=dict)
 
     async def run(self) -> None:
@@ -53,9 +52,10 @@ class HistorySchedule:
         """First loads, one series at a time. The provider's turn is given up between chunks, so refreshes get in."""
         for key in self.history.keys(provider):
             try:
-                while not await self.history.loaded(key):
+                caught_up = await self.history.loaded(key)
+                while not caught_up:
                     async with self._turn(provider):
-                        await self.history.advance(key)
+                        caught_up = await self.history.advance(key)
             except SourceUnavailable as exc:
                 log.warning("first load paused; will retry: %s", exc)
             except Exception:
@@ -63,20 +63,17 @@ class HistorySchedule:
 
     async def _refresh_forever(self) -> None:
         while True:
+            started = self.clock.now()
             await self.refresh()
-            now = self.clock.now()
-            await self.sleep((next_refresh(now, self.every) - now).total_seconds())
+            # Counted from the start: a refresh that waits for a late bar past the next close must not skip it.
+            wait = next_refresh(started, self.every) - self.clock.now()
+            await self.sleep(max(0.0, wait.total_seconds()))
             await self.registry.refresh()
 
     async def refresh(self) -> None:
         async with asyncio.TaskGroup() as group:
             for provider in self.history.feeds:
                 group.create_task(self._refresh_provider(provider))
-        if self.after_refresh is not None:
-            try:
-                await self.after_refresh()
-            except Exception:
-                log.exception("work after the refresh failed")
 
     async def _refresh_provider(self, provider: Source) -> None:
         keys = [k for k in self.history.keys(provider) if await self.history.loaded(k)]
@@ -102,13 +99,13 @@ class HistorySchedule:
                     pass
                 if retry_newest:
                     await self.history.retry_missing(key, newest_only=True)
+            return not await self.history.awaiting_newest(key)
         except SourceUnavailable as exc:
             log.warning("refresh failed: %s", exc)
             return False
         except Exception:
             log.exception("refresh of %s %s failed", key.instrument, key.interval)
             return False
-        return not await self.history.awaiting_newest(key)
 
     def _turn(self, provider: Source) -> asyncio.Lock:
         return self._turns.setdefault(provider, asyncio.Lock())

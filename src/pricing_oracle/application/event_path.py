@@ -11,7 +11,8 @@ import contextlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 
 from ..domain.catalogue import MarketConfig, PricePolicy
 from ..domain.prices import Asset, PriceUpdated, Quote, Selection, Source, select_price
@@ -129,7 +130,13 @@ class PricePublisher:
         )
 
     def latest(self) -> list[PriceUpdated]:
-        return list(self._published.values())
+        """The last events, with age judged now: an old price is stale even if nothing has been published since."""
+        now = self.clock.now()
+        windows = {p.policy_id: p.window for p in self._policies()}
+        return [
+            replace(u, stale=u.stale or now - u.event_time > windows.get(u.policy, timedelta()))
+            for u in self._published.values()
+        ]
 
     async def subscribe(self) -> AsyncIterator[PriceUpdated]:
         """The latest event per asset and policy first, then live events. A slow subscriber loses the oldest."""

@@ -153,3 +153,12 @@ class TestPolicies:
             pub.receive(quote())
         [old], [new] = before.tick(), after.tick()
         assert old.sequence == new.sequence == 1 and old.stream_id != new.stream_id
+
+
+def test_an_old_price_is_stale_even_if_ticking_has_stopped(clock: FakeClock) -> None:
+    pub = PricePublisher(market(), clock)
+    pub.receive(quote())
+    pub.tick()
+    assert [u.stale for u in pub.latest()] == [False]
+    clock.advance(minutes=2)
+    assert [u.stale for u in pub.latest()] == [True]

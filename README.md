@@ -16,26 +16,29 @@ Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.2.0 a
 | `GET /v1/price-updates` (server-sent events, `price`) | E1 PriceUpdated | OP-0103 |
 | `GET /v1/asset-catalogue` | C1 | — |
 | `GET /v1/price-policies` | C2 | — |
-| `GET /health`, `GET /ready` | Liveness, with unusable instruments; ready once an asset has a fresh price | — |
+| `GET /health` | Liveness; `degraded` after a background job restarted, or when an offered history is empty | — |
+| `GET /ready` | Ready while an asset accepted as collateral has a fresh price | — |
 
 Errors are `common.v1.ErrorResponse` bodies. Outside DEVELOPMENT the service listens only over mTLS and refuses
 callers without a certificate from the configured CA.
 
-Not built yet: the bar in progress, 4h and 1w bars, bar-change events, the synthetic provider, and history import and
-correction.
+Not built yet: the bar in progress, 4h and 1w bars, bar-change and `config` events, the synthetic provider, history
+import and correction, the metrics of service spec §7, and the version fields on H2 candles.
 
 ## Assets and price policies
 
 `src/pricing_oracle/market_data.json` holds the asset catalogue and the price policies. Adding an asset or a policy
-version is a reviewed change to that file; `PO_MARKET_DATA_CONFIG_PATH` points at another one. The service refuses to
-start on a file that breaks a rule. Instruments are checked with Coinbase at start and at each refresh, and an unusable
-one takes only its own asset out.
+version is a reviewed change to that file; `PO_MARKET_DATA_CONFIG_PATH` points at another one, in DEVELOPMENT
+only. The service refuses to start on a file that breaks a rule. Instruments are checked with their provider at start
+and at each refresh, and an unusable one takes only its own asset out.
 
 ## History
 
 Every provider's bars are kept as received (`provider_bars`). Each policy's curated series is built from them
 (`curated_bars`). Both are append-only and versioned, so `known_at` answers what was known at a moment. First loads run
-in the background, collateral first. Refreshes run 30 seconds after each `PO_REFRESH_MINUTES` boundary.
+in the background, collateral first. Refreshes run 30 seconds after each `PO_REFRESH_MINUTES` boundary. A provider that
+is switched off keeps its stored bars and its rank. A gap with `version` 0 is shown but not stored, because a provider
+may still deliver that bar.
 
 ## Sources in this version
 

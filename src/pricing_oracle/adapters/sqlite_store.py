@@ -215,6 +215,8 @@ class SqliteCandleStore:
     # Curated bars, one series per policy.
 
     async def put_curated(self, policy: str, candles: Sequence[Candle], recorded_at: datetime) -> int:
+        """Store each candle as its `version`. One whose bar has changed since it was read is left out."""
+
         def work() -> int:
             stored = 0
             with self._transaction():
@@ -225,11 +227,13 @@ class SqliteCandleStore:
                         "WHERE policy=? AND asset=? AND interval=? AND period_start=?",
                         key,
                     ).fetchone()
+                    if c.version != (row[0] or 0) + 1:
+                        continue
                     self._conn.execute(
                         "INSERT INTO curated_bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             *key,
-                            (row[0] or 0) + 1,
+                            c.version,
                             _txt(c.open),
                             _txt(c.high),
                             _txt(c.low),

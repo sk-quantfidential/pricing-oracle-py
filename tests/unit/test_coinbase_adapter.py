@@ -103,3 +103,15 @@ async def test_quote_feed_ends_when_nothing_arrives() -> None:
 
     feed = CoinbaseQuoteFeed(lambda: {"ETH": "ETH-USD"}, Connections(Silent()), silence_seconds=0.01)
     assert [q async for q in feed.quotes()] == []
+
+
+async def test_a_malformed_bar_counts_as_missing() -> None:
+    class Bad(FakeClient):
+        async def get_candles(self, *args: Any, **kwargs: Any) -> CandleSeries:
+            series = await super().get_candles(*args, **kwargs)
+            [candle] = series.candles
+            object.__setattr__(candle, "high", Decimal(1))
+            return series
+
+    result = await CoinbaseCandleFeed(Bad()).fetch(SOL, T0, T0 + 2 * HOUR, T0 + 5 * HOUR)  # type: ignore[arg-type]
+    assert (result.candles, result.missing) == ([], [T0, T0 + HOUR])

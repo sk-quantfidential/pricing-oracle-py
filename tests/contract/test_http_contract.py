@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -15,8 +16,9 @@ from pricing_oracle.application.event_path import PricePublisher
 from pricing_oracle.application.historic_path import HistoricService
 from pricing_oracle.application.instruments import InstrumentRegistry
 from pricing_oracle.domain.candles import Interval, SeriesKey
-from pricing_oracle.domain.prices import Source
-from pricing_oracle.presentation.app import Container, create_app
+from pricing_oracle.domain.catalogue import MarketConfig
+from pricing_oracle.domain.prices import Quote, Source
+from pricing_oracle.presentation.app import Container, _run_background, create_app
 
 from ..conftest import HOUR, T0, FakeCandleFeed, FakeClock, market, quote
 
@@ -107,6 +109,9 @@ class TestPriceSeries:
             ({"known_at": "2026-12-14T05:00:00"}, "known_at"),
             ({"include_forming": "true"}, "include_forming"),
             ({"interval": "4h"}, "interval"),
+            ({"from": "0001-01-01T00:00:00+14:00"}, "from"),
+            ({"to": "9999-12-31T23:59:59-14:00"}, "to"),
+            ({"known_at": "0001-01-01T00:00:00+14:00"}, "known_at"),
         ],
     )
     def test_each_parameter_is_checked(self, client: TestClient, params: dict[str, str], field: str) -> None:
@@ -232,10 +237,94 @@ class TestConfiguration:
         assert {a["symbol"]: a["available"] for a in body["assets"]} == {"BTC": True, "ETH": True, "XRP": False}
         assert client.get("/health").json() == {
             "status": "ok",
+            "restarted_jobs": [],
             "unusable_instruments": [{"provider": "coinbase", "asset": "XRP", "reason": "delisted"}],
+            "empty_histories": [],
         }
 
     def test_policies(self, client: TestClient) -> None:
         [house] = client.get("/v1/price-policies").json()["policies"]
         assert (house["policy_id"], house["version"], house["divergence_pct"]) == ("house", 1, "1")
         assert house["live_providers"]["XRP"] == ["coinbase"]
+
+
+class TestBackground:
+    async def test_a_failure_is_reported_and_does_not_stop_the_rest(
+        self, parts: tuple[Container, FakeCandleFeed, FakeCandleFeed], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        container = parts[0]
+        container.supervisor.restart_seconds = 0.01
+        keys = container.historic.keys
+        restarted = asyncio.Event()
+
+        def fails_once(provider: Source) -> list[SeriesKey]:
+            if not container.supervisor.failures:
+                raise sqlite3.OperationalError("disk I/O error")
+            restarted.set()
+            return keys(provider)
+
+        class Market:
+            source = Source.DERIBIT
+
+            async def quotes(self) -> AsyncIterator[Quote]:
+                yield quote()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(container.historic, "keys", fails_once)
+        container.quote_feeds = [Market()]
+        updates = container.publisher.subscribe()
+        task = asyncio.create_task(_run_background(container))
+        try:
+            async with asyncio.timeout(5):
+                await restarted.wait()
+                assert (await anext(updates)).asset == "BTC"
+        finally:
+            task.cancel()
+        with TestClient(create_app(container)) as client:
+            health = client.get("/health").json()
+        assert (health["status"], health["restarted_jobs"]) == ("degraded", ["history"])
+
+    async def test_ready_only_while_a_collateral_price_is_fresh(
+        self, parts: tuple[Container, FakeCandleFeed, FakeCandleFeed], client: TestClient, clock: FakeClock
+    ) -> None:
+        container = parts[0]
+        container.publisher.receive(quote(Source.COINBASE, asset="XRP"))
+        container.publisher.tick()
+        assert client.get("/ready").status_code == 503
+        container.publisher.receive(quote())
+        container.publisher.tick()
+        assert client.get("/ready").status_code == 200
+        clock.advance(minutes=2)
+        assert client.get("/ready").status_code == 503
+
+
+async def test_act_acp_01_a_catalogue_asset_is_priced_and_has_history(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    """Configuration alone adds an asset: no code names it."""
+    data = market(start=START).model_dump(mode="json")
+    xrp = next(a for a in data["assets"] if a["symbol"] == "XRP")
+    data["assets"].append(
+        {**xrp, "symbol": "NEW", "name": "New", "instruments": [{**xrp["instruments"][0], "instrument": "NEW-USD"}]}
+    )
+    for kind in ("live_providers", "history_providers"):
+        data["policies"][0][kind]["NEW"] = ["coinbase"]
+    config = MarketConfig.model_validate(data)
+    feed = FakeCandleFeed(Source.COINBASE)
+    feed.hold(*(START + i * HOUR for i in range(4)))
+    registry = InstrumentRegistry(config)
+    historic = HistoricService(config, registry, {Source.COINBASE: feed}, store, clock)
+    publisher = PricePublisher(config, clock)
+    publisher.receive(quote(Source.COINBASE, asset="NEW"))
+    publisher.tick()
+    while not await historic.advance(SeriesKey(Source.COINBASE, "NEW", "NEW-USD", Interval.HOUR)):
+        pass
+    container = Container(
+        config=config, registry=registry, clock=clock, publisher=publisher, historic=historic, run_background=False
+    )
+    with TestClient(create_app(container)) as client:
+        params = {"asset": "NEW", "interval": "1h", "from": "2026-12-14T05:00:00Z"}
+        assert len(client.get("/v1/price-series", params=params).json()["candles"]) == 4
+        catalogue = {a["symbol"]: a["available"] for a in client.get("/v1/asset-catalogue").json()["assets"]}
+    assert catalogue["NEW"] is True
+    assert [u.asset for u in publisher.latest()] == ["NEW"]

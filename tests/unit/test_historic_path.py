@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -170,7 +171,7 @@ class TestCurating:
         await load(svc)
         before = clock.now()
         clock.advance(minutes=1)
-        await store.put_curated("house", [replace(bar(ALL[1], close="99"), corrected=True)], clock.now())
+        await store.put_curated("house", [replace(bar(ALL[1], close="99"), corrected=True, version=2)], clock.now())
         clock.advance(minutes=1)
         # The provider restating its bar does not undo an approved correction.
         await store.put_provider(key(), [bar(ALL[1], close="98")], clock.now())
@@ -247,3 +248,144 @@ class TestStore:
             Candle("BTC", H1, START, *(None,) * 6, backfilled=True, gap_reason=GapReason.NO_SOURCE)
         with pytest.raises(ValueError):
             Candle("BTC", H1, START, *(None,) * 4, None, Source.COINBASE)
+
+
+class TestTogether:
+    """Queries, refreshes and corrections happen at once, and the process can stop at any point."""
+
+    def holed(self, store: SqliteCandleStore, clock: FakeClock) -> tuple[HistoricService, FakeCandleFeed]:
+        coinbase = feed(Source.COINBASE, *ALL[:2], *ALL[3:])
+        return service(store, clock, coinbase, feed(Source.OKX, *ALL, close="101")), coinbase
+
+    async def hole(self, store: SqliteCandleStore) -> Candle:
+        [found] = await store.curated_bars("house", "BTC", H1, ALL[2], ALL[3])
+        return found
+
+    async def test_queries_at_once_store_one_version(self, store: SqliteCandleStore, clock: FakeClock) -> None:
+        svc, _ = self.holed(store, clock)
+        await load(svc)
+        await asyncio.gather(*(svc.series("BTC", H1, START, T0) for _ in range(5)))
+        assert (await self.hole(store)).version == 1
+
+    async def test_a_query_cannot_put_a_backfill_over_the_real_bar(
+        self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        svc, coinbase = self.holed(store, clock)
+        await load(svc)
+        coinbase.hold(ALL[2])
+        put, reached, go = store.put_curated, asyncio.Event(), asyncio.Event()
+
+        async def slow(policy: str, bars: list[Candle], at: datetime) -> int:
+            reached.set()
+            await go.wait()
+            return await put(policy, bars, at)
+
+        monkeypatch.setattr(store, "put_curated", slow)
+        query = asyncio.create_task(svc.series("BTC", H1, START, T0))
+        await reached.wait()
+        refresh = asyncio.create_task(svc.retry_missing(key()))
+        await asyncio.sleep(0.05)
+        go.set()
+        await asyncio.gather(query, refresh)
+        found = await self.hole(store)
+        assert (found.source, found.version, found.backfilled) == (Source.COINBASE, 2, False)
+
+    async def test_a_correction_made_meanwhile_is_kept(
+        self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        svc, _ = self.holed(store, clock)
+        await load(svc)
+        put = store.put_curated
+
+        async def after_a_correction(policy: str, bars: list[Candle], at: datetime) -> int:
+            await put(policy, [replace(bar(ALL[2], close="99"), corrected=True)], at)
+            return await put(policy, bars, at)
+
+        monkeypatch.setattr(store, "put_curated", after_a_correction)
+        shown = (await svc.series("BTC", H1, START, T0)).candles[2]
+        assert (shown.close, shown.corrected) == (Decimal(99), True)
+
+    async def test_a_stop_before_curating_is_made_good(
+        self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        coinbase = feed(Source.COINBASE, *ALL)
+        svc = service(store, clock, coinbase)
+
+        async def stop(*_: object, **__: object) -> int:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(svc, "curate", stop)
+        with pytest.raises(asyncio.CancelledError):
+            await svc.advance(key())
+        await load(service(store, clock, coinbase))
+        assert len(await store.curated_bars("house", "BTC", H1, START, T0)) == 6
+
+    async def test_known_at_is_when_the_bar_arrived(
+        self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        coinbase = feed(Source.COINBASE, *ALL)
+        svc = service(store, clock, coinbase)
+        await load(svc)
+        clock.advance(hours=1, seconds=30)
+        coinbase.hold(T0)
+        fetch = coinbase.fetch
+
+        async def slow(*args: object) -> object:
+            clock.advance(seconds=10)
+            return await fetch(*args)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(coinbase, "fetch", slow)
+        asked = clock.now()
+        await svc.advance(key())
+        for provider in (None, Source.COINBASE):
+            then = await svc.series("BTC", H1, START, T0 + HOUR, provider=provider, known_at=asked)
+            assert [c.period_start for c in then.candles] == ALL
+
+
+class TestProvidersThatGiveNothing:
+    async def test_an_empty_history_is_a_fault_not_a_finished_load(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        coinbase, okx = feed(Source.COINBASE), feed(Source.OKX, *ALL, close="101")
+        svc = service(store, clock, coinbase, okx)
+        await load(svc)
+        assert svc.empty_histories() == [key()]
+        assert not await svc.loaded(key())
+        assert [c.source for c in (await svc.series("BTC", H1, START, T0)).candles] == [Source.OKX] * 6
+        # Repaired: the whole history is read again.
+        coinbase.hold(*ALL)
+        clock.advance(hours=6)
+        await load(svc)
+        assert svc.empty_histories() == []
+        assert len(await store.provider_bars(key(), START, T0)) == 6
+
+    async def test_a_switched_off_provider_keeps_its_bars_and_rank(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        okx = feed(Source.OKX, *ALL, close="101")
+        await load(service(store, clock, feed(Source.COINBASE, *ALL), okx))
+        shown = (await service(store, clock, okx).series("BTC", H1, START, T0)).candles
+        assert {(c.source, c.backfilled, c.version) for c in shown} == {(Source.COINBASE, False, 1)}
+
+    async def test_act_mdp_02_a_missing_last_bar_is_a_gap_and_not_fresh(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        svc = service(store, clock, feed(Source.COINBASE, *ALL[:5]), feed(Source.OKX, *ALL))
+        while not await svc.advance(key()):
+            pass
+        clock.advance(minutes=6)  # OKX has not been asked yet, so the gap is shown but not stored.
+        shown = await svc.series("BTC", H1, START)
+        assert [(c.period_start, c.version, c.recorded_at) for c in shown.candles if c.is_gap] == [(ALL[5], 0, None)]
+        assert shown.latest_event_time == ALL[5]
+        assert shown.stale
+
+    async def test_a_bar_just_closed_is_not_taken_from_the_next_provider(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        svc = service(store, clock, feed(Source.COINBASE, *ALL), feed(Source.OKX, *ALL, T0, close="101"))
+        await load(svc)
+        clock.advance(hours=1, minutes=1)
+        await svc.advance(key(Source.OKX))
+        assert (await svc.series("BTC", H1, T0)).candles == []
+        clock.advance(minutes=5)
+        assert [c.source for c in (await svc.series("BTC", H1, T0)).candles] == [Source.OKX]

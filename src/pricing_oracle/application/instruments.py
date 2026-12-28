@@ -16,6 +16,8 @@ from .ports import InstrumentChecker
 
 log = logging.getLogger(__name__)
 
+CHECK_SECONDS = 5
+
 
 @dataclass
 class InstrumentRegistry:
@@ -32,7 +34,8 @@ class InstrumentRegistry:
         unanswered = 0
         for asset, entry in self._at(provider):
             try:
-                problem = await checker.problem(entry.instrument)
+                async with asyncio.timeout(CHECK_SECONDS):
+                    problem = await checker.problem(entry.instrument)
             except Exception:
                 log.warning("could not check %s at %s", entry.instrument, provider)
                 unanswered += 1

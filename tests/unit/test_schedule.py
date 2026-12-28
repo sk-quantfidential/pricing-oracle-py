@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from pricing_oracle.adapters.sqlite_store import SqliteCandleStore
 from pricing_oracle.application.historic_path import HistoricService
 from pricing_oracle.application.instruments import InstrumentRegistry
+from pricing_oracle.application.ports import FetchResult
 from pricing_oracle.application.schedule import HistorySchedule, next_refresh
 from pricing_oracle.domain.candles import Interval, SeriesKey
 from pricing_oracle.domain.prices import Source
@@ -103,3 +105,34 @@ async def test_a_provider_that_is_down_is_caught_up_later(store: SqliteCandleSto
     feed.hold(T0, T0 + HOUR, T0 + 2 * HOUR)
     await plan.refresh()
     assert len(await store.curated_bars("house", "BTC", Interval.HOUR, T0, T0 + 3 * HOUR)) == 3
+
+
+async def test_act_mdp_21_a_start_just_before_the_hour_does_not_miss_the_next_close(
+    store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = FakeCandleFeed(Source.COINBASE)
+    feed.hold(*(START + i * HOUR for i in range(6)))
+    await schedule(store, clock, feed).load(Source.COINBASE)
+    feed.hold(*(T0 + i * HOUR for i in range(4)))
+    fetch = feed.fetch
+
+    async def no_newest_xrp(key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
+        answer = await fetch(key, start, end, now)
+        late = [c.period_start for c in answer.candles if key.asset == "XRP" and c.period_start == T0]
+        return FetchResult([c for c in answer.candles if c.period_start not in late], [*answer.missing, *late])
+
+    monkeypatch.setattr(feed, "fetch", no_newest_xrp)
+    # The first refresh waits for XRP's late bar past the next close.
+    clock.current = T0 + HOUR + timedelta(minutes=57, seconds=40)
+    sleeps = 0
+
+    def stop_after_a_while() -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 7:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await schedule(store, clock, feed, stop_after_a_while)._refresh_forever()
+    [closed] = await store.curated_bars("house", "BTC", Interval.HOUR, T0 + HOUR, T0 + 2 * HOUR)
+    assert closed.recorded_at is not None and closed.recorded_at - (T0 + 2 * HOUR) <= timedelta(minutes=5)

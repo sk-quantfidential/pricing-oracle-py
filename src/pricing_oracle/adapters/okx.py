@@ -17,7 +17,9 @@ from typing import Any, Protocol
 from ..application.ports import FetchResult
 from ..domain.candles import Candle, Interval, SeriesKey
 from ..domain.prices import Asset, Quote, Source
+from .bars import to_candle
 
+OKX_UNKNOWN_INSTRUMENT = "51001"
 BARS = {Interval.HOUR: "1H", Interval.DAY: "1Dutc"}
 
 
@@ -74,19 +76,32 @@ class OkxCandleFeed:
             # Only confirmed (closed) candles inside the range; OKX returns the open one too.
             if not c.confirm or not (start <= stamp < end) or stamp + interval.delta > now:
                 continue
-            found[stamp] = Candle(
-                asset=key.asset,
-                interval=interval,
-                period_start=stamp,
-                open=c.open,
-                high=c.high,
-                low=c.low,
-                close=c.close,
-                volume=c.volume,
-                source=Source.OKX,
-            )
+            if candle := to_candle(key, stamp, c):
+                found[stamp] = candle
         expected = [s for s in interval.starts(start, end) if s + interval.delta <= now]
         return FetchResult([found[k] for k in sorted(found)], [s for s in expected if s not in found])
+
+
+class OkxInstruments(Protocol):
+    async def get_instrument(self, inst_type: Any, inst_id: str) -> Any: ...
+
+
+class OkxInstrumentChecker:
+    """Catalogue AC-05 for OKX spot markets."""
+
+    def __init__(self, connect: Callable[[], AbstractAsyncContextManager[OkxInstruments]], spot: Any = "SPOT") -> None:
+        self._connect = connect
+        self._spot = spot
+
+    async def problem(self, instrument: str) -> str | None:
+        async with self._connect() as service:
+            try:
+                found = await service.get_instrument(self._spot, instrument)
+            except Exception as exc:
+                if getattr(exc, "code", None) == OKX_UNKNOWN_INSTRUMENT:
+                    return "OKX does not list it"
+                raise
+        return None if found.state == "live" else f"OKX reports it {found.state}"
 
 
 class OkxQuoteFeed:

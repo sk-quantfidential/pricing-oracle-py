@@ -56,7 +56,7 @@ class Candle:
     source: Source | None
     backfilled: bool = False
     gap_reason: GapReason | None = None
-    version: int = 1
+    version: int = 1  # 0: a gap shown in an answer but not stored
     corrected: bool = False
     recorded_at: datetime | None = None
 

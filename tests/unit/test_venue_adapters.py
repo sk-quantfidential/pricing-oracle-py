@@ -12,8 +12,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from pricing_oracle.adapters.deribit import DeribitIndexQuoteFeed
-from pricing_oracle.adapters.okx import OkxCandleFeed, OkxQuoteFeed
+from pricing_oracle.adapters.deribit import DeribitIndexChecker, DeribitIndexQuoteFeed
+from pricing_oracle.adapters.okx import OkxCandleFeed, OkxInstrumentChecker, OkxQuoteFeed
 from pricing_oracle.domain.candles import Interval, SeriesKey
 from pricing_oracle.domain.prices import Source
 
@@ -182,3 +182,54 @@ async def test_deribit_refuses_a_float_price() -> None:
     feed = DeribitIndexQuoteFeed(FakeDeribit({"btc_usd": 95000.12}).connect, lambda: {"BTC": "btc_usd"})
     with pytest.raises(TypeError, match="not Decimal"):
         await anext(feed.quotes())
+
+
+async def test_a_malformed_bar_counts_as_missing() -> None:
+    market = FakeOkxMarket([OkxBar(T0), OkxBar(T0 + HOUR, high=Decimal("99"))])
+    result = await OkxCandleFeed(market.connect).fetch(BTC, T0, T0 + 2 * HOUR, now=T0 + 3 * HOUR)
+    assert [c.period_start for c in result.candles] == [T0]
+    assert result.missing == [T0 + HOUR]
+
+
+async def test_one_bad_deribit_index_does_not_stop_the_others() -> None:
+    class OneBad(FakeDeribit):
+        async def get_index_price(self, index_name: str) -> IndexAnswer:
+            if index_name == "bad":
+                raise ConnectionError("no such index")
+            return IndexAnswer(Decimal("3400.5"))
+
+    service = OneBad([])
+    feed = DeribitIndexQuoteFeed(service.connect, lambda: {"BTC": "bad", "ETH": "eth_usd"}, poll_seconds=0)
+    assert (await anext(aiter(feed.quotes()))).asset == "ETH"
+    dead = DeribitIndexQuoteFeed(service.connect, lambda: {"BTC": "bad"}, poll_seconds=0)
+    with pytest.raises(ConnectionError):
+        await anext(aiter(dead.quotes()))
+
+
+async def test_instrument_checks() -> None:
+    class Unknown(Exception):
+        code = "51001"
+
+    class Venue:
+        async def get_instrument(self, inst_type: Any, inst_id: str) -> Any:
+            if inst_id == "NOPE-USDT":
+                raise Unknown
+            if inst_id == "DOWN-USDT":
+                raise ConnectionError
+            return type("Found", (), {"state": "live" if inst_id == "BTC-USDT" else "suspend"})
+
+        async def get_index_price_names(self) -> list[str]:
+            return ["btc_usd"]
+
+        @asynccontextmanager
+        async def connect(self) -> AsyncIterator[Venue]:
+            yield self
+
+    okx, deribit = OkxInstrumentChecker(Venue().connect), DeribitIndexChecker(Venue().connect)
+    assert await okx.problem("BTC-USDT") is None
+    assert await okx.problem("OLD-USDT") == "OKX reports it suspend"
+    assert await okx.problem("NOPE-USDT") == "OKX does not list it"
+    with pytest.raises(ConnectionError):
+        await okx.problem("DOWN-USDT")
+    assert await deribit.problem("btc_usd") is None
+    assert await deribit.problem("xyz_usd") == "Deribit has no such index"

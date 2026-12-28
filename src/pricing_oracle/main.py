@@ -14,16 +14,17 @@ from deribit_client_gw.adapters.websocket.exchange import DeribitWsClient
 from deribit_client_gw.presentation.market_data_service import DeribitMarketDataService
 from okx_client_gw.adapters.http.okx_http_client import OkxHttpClient
 from okx_client_gw.adapters.websocket.okx_ws_client import OkxWsClient
+from okx_client_gw.application.services.instrument_service import InstrumentService as OkxInstrumentService
 from okx_client_gw.application.services.market_service import MarketDataService as OkxMarketDataService
 from okx_client_gw.application.services.streaming_service import StreamingService as OkxStreamingService
-from okx_client_gw.domain.enums import Bar
+from okx_client_gw.domain.enums import Bar, InstType
 from okx_client_gw.ports.http_client import OkxHttpClientProtocol
 
 from .adapters.clock import SystemClock
 from .adapters.coinbase import CoinbaseCandleFeed, CoinbaseQuoteFeed
-from .adapters.deribit import DeribitIndexQuoteFeed
+from .adapters.deribit import DeribitIndexChecker, DeribitIndexQuoteFeed
 from .adapters.market_config import load_market_config
-from .adapters.okx import OkxCandleFeed, OkxQuoteFeed
+from .adapters.okx import OkxCandleFeed, OkxInstrumentChecker, OkxQuoteFeed
 from .adapters.sqlite_store import SqliteCandleStore
 from .adapters.yahoo import YahooTradFiFeed
 from .application.event_path import PricePublisher
@@ -53,6 +54,12 @@ async def _okx_candles() -> AsyncIterator[OkxMarketDataService]:
 
 
 @asynccontextmanager
+async def _okx_instruments() -> AsyncIterator[OkxInstrumentService]:
+    async with OkxHttpClient() as client:
+        yield OkxInstrumentService(cast("OkxHttpClientProtocol", client))
+
+
+@asynccontextmanager
 async def _okx_tickers() -> AsyncIterator[OkxStreamingService]:
     client = OkxWsClient()
     async with client:
@@ -71,9 +78,11 @@ def main() -> None:
         registry.checkers[Source.COINBASE] = coinbase
         quote_feeds.append(CoinbaseQuoteFeed(partial(registry.live, Source.COINBASE)))
     if settings.enable_deribit:
+        registry.checkers[Source.DERIBIT] = DeribitIndexChecker(_deribit)
         # Event path only: the index has no candle history of its own (Deribit candles deferred).
         quote_feeds.append(DeribitIndexQuoteFeed(_deribit, partial(registry.live, Source.DERIBIT)))
     if settings.enable_okx:
+        registry.checkers[Source.OKX] = OkxInstrumentChecker(_okx_instruments, InstType.SPOT)
         candle_feeds[Source.OKX] = OkxCandleFeed(_okx_candles, bar_type=Bar)
         quote_feeds.append(OkxQuoteFeed(_okx_tickers, partial(registry.live, Source.OKX)))
     store = SqliteCandleStore(settings.candle_db_path)

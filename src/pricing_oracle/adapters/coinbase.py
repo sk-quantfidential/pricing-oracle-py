@@ -9,8 +9,9 @@ from datetime import UTC, datetime
 from coinbase_client_gw import CoinbaseCandleClient, CoinbaseTickerStream, Granularity
 
 from ..application.ports import FetchResult
-from ..domain.candles import Candle, Interval, SeriesKey
+from ..domain.candles import Interval, SeriesKey
 from ..domain.prices import Asset, Quote, Source
+from .bars import to_candle
 
 GRANULARITY = {Interval.HOUR: Granularity.ONE_HOUR, Interval.DAY: Granularity.ONE_DAY}
 
@@ -42,22 +43,10 @@ class CoinbaseCandleFeed:
     async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
         client = await self._ready()
         series = await client.get_candles(key.instrument, GRANULARITY[key.interval], start, end, now=now)
+        converted = {c.start: to_candle(key, c.start, c) for c in series.candles}
+        bad = [start for start, candle in converted.items() if candle is None]
         return FetchResult(
-            candles=[
-                Candle(
-                    asset=key.asset,
-                    interval=key.interval,
-                    period_start=c.start,
-                    open=c.open,
-                    high=c.high,
-                    low=c.low,
-                    close=c.close,
-                    volume=c.volume,
-                    source=Source.COINBASE,
-                )
-                for c in series.candles
-            ],
-            missing=list(series.missing),
+            candles=[c for c in converted.values() if c is not None], missing=sorted([*series.missing, *bad])
         )
 
 
