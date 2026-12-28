@@ -19,11 +19,11 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-coinbase-client-gw = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py", rev = "67b44ea684009014b7ab6874f3e7d15ad8ad0bac" }
-# Gateways pinned to commits on their main branches.
+# Coinbase and OKX are pinned to commits of their open pull requests; repin to main once those merge.
+coinbase-client-gw = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py", rev = "ffd1a6da1f85e1b210486c9ea149091df1dac3a2" }
+okx-client-gw = { git = "https://github.com/sk-quantfidential/okx-client-gw-py", rev = "faa10b79960974882b690c35799380a4e1d4e2eb" }
+# Deribit and Yahoo are pinned to commits on their main branches.
 deribit-client-gw = { git = "https://github.com/sk-quantfidential/deribit-py-ws-gw", rev = "8e2478652f90da6f5e63b21ed0d747ea03474e7c" }
-okx-client-gw = { git = "https://github.com/sk-quantfidential/okx-client-gw-py", rev = "7fefcba4a9211a560f51f1513cb8d940013632be" }
-# Yahoo gateway pinned to a commit on its main branch.
 yfinance-client-gw = { git = "https://github.com/sk-quantfidential/yfinance-client-gw-py", rev = "15b30061cf4728c7e1d5711a32595e8daec09942" }
 client-gw-core = { git = "https://github.com/sk-quantfidential/client-gw-core-py", rev = "8ee9ed9" }
 

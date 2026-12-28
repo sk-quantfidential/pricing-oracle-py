@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol
 
-from ..domain.candles import Candle, Interval, MissingBar
+from ..domain.candles import Candle, Interval, MissingBar, SeriesKey
 from ..domain.prices import Asset, Quote, Source
 from ..domain.tradfi import TradFiCandle
 
@@ -37,31 +37,62 @@ class CandleFeed(Protocol):
     @property
     def source(self) -> Source: ...
 
-    async def fetch(
-        self, asset: Asset, interval: Interval, start: datetime, end: datetime, now: datetime
-    ) -> FetchResult: ...
+    async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult: ...
+
+
+class InstrumentChecker(Protocol):
+    async def problem(self, instrument: str) -> str | None:
+        """Why the instrument cannot be used, or None when it can. Raises when the provider did not answer."""
+        ...
+
+
+@dataclass(frozen=True)
+class LoadState:
+    """How far a provider's series has been read. `complete` once the first load has caught up with the clock."""
+
+    loaded_to: datetime
+    complete: bool
 
 
 class CandleStore(Protocol):
-    """Append-only: a changed bar is a new version; nothing is updated or deleted."""
+    """Two append-only layers: provider bars as received, and curated bars per policy (contract §3.2).
 
-    async def put(self, candle: Candle) -> Candle | None:
-        """Store the bar as a new version if it differs from the latest one. Returns the stored version, or None."""
+    A changed bar is a new version. `known_at` reads the versions recorded by that time.
+    """
+
+    async def put_provider(self, key: SeriesKey, candles: Sequence[Candle], recorded_at: datetime) -> int:
+        """Store bars that differ from their latest version. Returns how many were stored."""
         ...
 
-    async def latest(self, asset: Asset, interval: Interval, start: datetime, end: datetime) -> list[Candle]: ...
+    async def provider_bars(
+        self, key: SeriesKey, start: datetime, end: datetime, known_at: datetime | None = None
+    ) -> list[Candle]: ...
 
-    async def last_period_start(self, asset: Asset, interval: Interval) -> datetime | None: ...
+    async def first_provider_bar(self, key: SeriesKey) -> datetime | None: ...
 
-    async def versions(self, asset: Asset, interval: Interval, period_start: datetime) -> list[Candle]: ...
+    async def put_curated(self, policy: str, candles: Sequence[Candle], recorded_at: datetime) -> int: ...
 
-    async def add_missing(self, bar: MissingBar) -> None:
-        """Record a missing bar; keeps the first `first_seen` if it is already recorded."""
+    async def curated_bars(
+        self,
+        policy: str,
+        asset: Asset,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+        known_at: datetime | None = None,
+    ) -> list[Candle]: ...
+
+    async def load_state(self, key: SeriesKey) -> LoadState | None: ...
+
+    async def set_load_state(self, key: SeriesKey, state: LoadState) -> None: ...
+
+    async def add_missing(self, key: SeriesKey, bars: Sequence[MissingBar]) -> None:
+        """Record missing bars; keeps the first `first_seen` of one already recorded."""
         ...
 
-    async def missing(self, asset: Asset, interval: Interval) -> list[MissingBar]: ...
+    async def missing(self, key: SeriesKey) -> list[MissingBar]: ...
 
-    async def resolve_missing(self, bar: MissingBar) -> None: ...
+    async def resolve_missing(self, key: SeriesKey, period_starts: Sequence[datetime]) -> None: ...
 
 
 class TradFiFeed(Protocol):

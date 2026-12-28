@@ -134,7 +134,7 @@ dependencies = [
 [[package]]
 name = "coinbase-client-gw"
 version = "0.1.0"
-source = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=67b44ea684009014b7ab6874f3e7d15ad8ad0bac#67b44ea684009014b7ab6874f3e7d15ad8ad0bac" }
+source = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ffd1a6da1f85e1b210486c9ea149091df1dac3a2#ffd1a6da1f85e1b210486c9ea149091df1dac3a2" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "httpx" },
@@ -384,7 +384,7 @@ wheels = [
 [[package]]
 name = "okx-client-gw"
 version = "0.1.0"
-source = { git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be#7fefcba4a9211a560f51f1513cb8d940013632be" }
+source = { git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=faa10b79960974882b690c35799380a4e1d4e2eb#faa10b79960974882b690c35799380a4e1d4e2eb" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "pydantic" },
@@ -455,10 +455,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=67b44ea684009014b7ab6874f3e7d15ad8ad0bac" },
+    { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ffd1a6da1f85e1b210486c9ea149091df1dac3a2" },
     { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=8e2478652f90da6f5e63b21ed0d747ea03474e7c" },
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=7fefcba4a9211a560f51f1513cb8d940013632be" },
+    { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=faa10b79960974882b690c35799380a4e1d4e2eb" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "uvicorn", specifier = ">=0.32" },
     { name = "yfinance-client-gw", git = "https://github.com/sk-quantfidential/yfinance-client-gw-py?rev=15b30061cf4728c7e1d5711a32595e8daec09942" },

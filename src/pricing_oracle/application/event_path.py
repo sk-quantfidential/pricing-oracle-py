@@ -1,30 +1,26 @@
-"""Event path: take quotes from every source, select a price per asset each second, publish PriceUpdated (E1)."""
+"""Event path: take quotes from every source, price each asset under each policy every second, publish E1.
+
+`sequence` starts again at 1 in a new process. `stream_id` changes with it, so a consumer can tell a restart from an
+out-of-order event; without it, consumers would drop live prices until the count passed its old value.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+import uuid
 from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 
-from ..domain.prices import (
-    Asset,
-    Path,
-    PricePolicy,
-    PriceUpdated,
-    Quote,
-    Selection,
-    Source,
-    SourceHierarchy,
-    SourceRejected,
-    select_price,
-)
+from ..domain.catalogue import MarketConfig, PricePolicy
+from ..domain.prices import Asset, PriceUpdated, Quote, Selection, Source, select_price
 from .ports import Clock, QuoteFeed
 
 log = logging.getLogger(__name__)
 
-SUBSCRIBER_BUFFER = 64
+SUBSCRIBER_BUFFER = 256
 
 
 @dataclass
@@ -36,23 +32,21 @@ class FeedCounters:
 
 @dataclass
 class PricePublisher:
-    hierarchy: SourceHierarchy
-    policy: PricePolicy
+    config: MarketConfig
     clock: Clock
+    stream_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     _latest_quotes: dict[Asset, dict[Source, Quote]] = field(default_factory=dict)
-    _published: dict[Asset, PriceUpdated] = field(default_factory=dict)
+    _published: dict[tuple[str, Asset], PriceUpdated] = field(default_factory=dict)
     _subscribers: set[asyncio.Queue[PriceUpdated]] = field(default_factory=set)
     counters: dict[Source, FeedCounters] = field(default_factory=dict)
 
     def receive(self, quote: Quote) -> bool:
-        """Take one normalised quote. Rejects sources outside the hierarchy and out-of-order venue messages."""
+        """Take one normalised quote. Rejects a source no policy names for the asset, and out-of-order messages."""
         counters = self.counters.setdefault(quote.source, FeedCounters())
         counters.received += 1
-        try:
-            self.hierarchy.check(quote.asset, quote.source, Path.EVENT)
-        except SourceRejected:
+        if not any(quote.source in p.live_providers.get(quote.asset, ()) for p in self._policies()):
             counters.rejected += 1
-            log.warning("quote rejected: %s is not an event source for %s", quote.source, quote.asset)
+            log.warning("quote rejected: no policy prices %s from %s", quote.asset, quote.source)
             return False
         by_source = self._latest_quotes.setdefault(quote.asset, {})
         current = by_source.get(quote.source)
@@ -63,38 +57,60 @@ class PricePublisher:
         return True
 
     def tick(self) -> list[PriceUpdated]:
-        """Run once per second: publish each asset whose selected price or flags changed (ACT-MDP-17)."""
+        """Run once per second: publish each asset and policy whose price or flags changed (ACT-MDP-17)."""
         now = self.clock.now()
         published = []
-        for asset, quotes in self._latest_quotes.items():
-            selection = select_price(asset, quotes, self.hierarchy, self.policy, now)
-            if selection is None or not self._changed(asset, selection):
-                continue
-            previous = self._published.get(asset)
-            update = PriceUpdated(
-                asset=asset,
-                mid=selection.quote.mid,
-                bid=selection.quote.bid,
-                ask=selection.quote.ask,
-                source=selection.quote.source,
-                event_time=selection.quote.event_time,
-                ingestion_time=selection.quote.ingestion_time,
-                sequence=(previous.sequence if previous else 0) + 1,
-                stale=selection.stale,
-                divergent=selection.divergent,
-            )
-            self._published[asset] = update
-            published.append(update)
-            for queue in list(self._subscribers):
-                _offer(queue, update)
+        for policy in self._policies():
+            for asset, quotes in self._latest_quotes.items():
+                selection = select_price(
+                    policy.live_providers.get(asset, ()),
+                    quotes,
+                    now,
+                    window=policy.window,
+                    divergence=policy.divergence,
+                )
+                if selection is None or not self._changed(policy, asset, selection):
+                    continue
+                update = self._update(policy, asset, selection)
+                self._published[policy.policy_id, asset] = update
+                published.append(update)
+                for queue in list(self._subscribers):
+                    _offer(queue, update)
         return published
 
-    def _changed(self, asset: Asset, selection: Selection) -> bool:
-        previous = self._published.get(asset)
+    def _policies(self) -> list[PricePolicy]:
+        now = self.clock.now()
+        in_force = (self.config.policy_at(policy_id, now) for policy_id in self.config.policy_ids)
+        return [p for p in in_force if p is not None]
+
+    def _update(self, policy: PricePolicy, asset: Asset, selection: Selection) -> PriceUpdated:
+        quote = selection.quote
+        previous = self._published.get((policy.policy_id, asset))
+        return PriceUpdated(
+            asset=asset,
+            policy=policy.policy_id,
+            policy_version=policy.version,
+            stream_id=self.stream_id,
+            mid=quote.mid,
+            bid=quote.bid,
+            ask=quote.ask,
+            source=quote.source,
+            event_time=quote.event_time,
+            ingestion_time=quote.ingestion_time,
+            sequence=(previous.sequence if previous else 0) + 1,
+            stale=selection.stale,
+            divergent=selection.divergent,
+            last_trade_price=quote.last_trade_price,
+            last_trade_time=quote.last_trade_time,
+        )
+
+    def _changed(self, policy: PricePolicy, asset: Asset, selection: Selection) -> bool:
+        previous = self._published.get((policy.policy_id, asset))
         if previous is None:
             return True
         quote = selection.quote
         return (
+            policy.version,
             quote.source,
             quote.mid,
             quote.bid,
@@ -103,6 +119,7 @@ class PricePublisher:
             selection.stale,
             selection.divergent,
         ) != (
+            previous.policy_version,
             previous.source,
             previous.mid,
             previous.bid,
@@ -113,10 +130,16 @@ class PricePublisher:
         )
 
     def latest(self) -> list[PriceUpdated]:
-        return list(self._published.values())
+        """The last events, with age judged now: an old price is stale even if nothing has been published since."""
+        now = self.clock.now()
+        windows = {p.policy_id: p.window for p in self._policies()}
+        return [
+            replace(u, stale=u.stale or now - u.event_time > windows.get(u.policy, timedelta()))
+            for u in self._published.values()
+        ]
 
     async def subscribe(self) -> AsyncIterator[PriceUpdated]:
-        """The latest event per asset first, then live events. A slow subscriber loses the oldest, not the newest."""
+        """The latest event per asset and policy first, then live events. A slow subscriber loses the oldest."""
         queue: asyncio.Queue[PriceUpdated] = asyncio.Queue(maxsize=SUBSCRIBER_BUFFER)
         for update in self.latest():
             _offer(queue, update)

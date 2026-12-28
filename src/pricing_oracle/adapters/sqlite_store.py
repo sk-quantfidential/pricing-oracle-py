@@ -1,28 +1,56 @@
-"""Append-only SQLite candle store (Dev). Triggers refuse UPDATE and DELETE on candles."""
+"""Append-only SQLite candle store (Dev). Triggers refuse UPDATE and DELETE on candles.
+
+The `candles` table of v0.1 is no longer read: it did not keep each provider's own bars. History is loaded again.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import sqlite3
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path as FsPath
+from typing import Any
 
-from ..domain.candles import Candle, GapReason, Interval, MissingBar
+from ..application.ports import LoadState
+from ..domain.candles import Candle, GapReason, Interval, MissingBar, SeriesKey
 from ..domain.prices import Asset, Source
 from ..domain.tradfi import TradFiCandle
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS candles (
-    asset TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL, version INTEGER NOT NULL,
-    open TEXT, high TEXT, low TEXT, close TEXT, volume TEXT, source TEXT,
-    backfilled INTEGER NOT NULL, gap_reason TEXT, stored_at TEXT NOT NULL,
-    PRIMARY KEY (asset, interval, period_start, version)
+CREATE TABLE IF NOT EXISTS provider_bars (
+    provider TEXT NOT NULL, asset TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL,
+    period_start TEXT NOT NULL, version INTEGER NOT NULL,
+    open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL, close TEXT NOT NULL, volume TEXT,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (provider, instrument, interval, period_start, version)
 );
-CREATE TRIGGER IF NOT EXISTS candles_no_update BEFORE UPDATE ON candles
+CREATE TRIGGER IF NOT EXISTS provider_bars_no_update BEFORE UPDATE ON provider_bars
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS candles_no_delete BEFORE DELETE ON candles
+CREATE TRIGGER IF NOT EXISTS provider_bars_no_delete BEFORE DELETE ON provider_bars
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TABLE IF NOT EXISTS curated_bars (
+    policy TEXT NOT NULL, asset TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL,
+    version INTEGER NOT NULL, open TEXT, high TEXT, low TEXT, close TEXT, volume TEXT, source TEXT,
+    backfilled INTEGER NOT NULL, corrected INTEGER NOT NULL, gap_reason TEXT, recorded_at TEXT NOT NULL,
+    PRIMARY KEY (policy, asset, interval, period_start, version)
+);
+CREATE TRIGGER IF NOT EXISTS curated_bars_no_update BEFORE UPDATE ON curated_bars
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS curated_bars_no_delete BEFORE DELETE ON curated_bars
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TABLE IF NOT EXISTS load_state (
+    provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL,
+    loaded_to TEXT NOT NULL, complete INTEGER NOT NULL,
+    PRIMARY KEY (provider, instrument, interval)
+);
+CREATE TABLE IF NOT EXISTS missing_provider_bars (
+    provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    PRIMARY KEY (provider, instrument, interval, period_start)
+);
 CREATE TABLE IF NOT EXISTS tradfi_candles (
     instrument TEXT NOT NULL, session TEXT NOT NULL, version INTEGER NOT NULL,
     open TEXT, high TEXT, low TEXT, close TEXT, volume TEXT, source TEXT, gap_reason TEXT, stored_at TEXT NOT NULL,
@@ -32,10 +60,6 @@ CREATE TRIGGER IF NOT EXISTS tradfi_no_update BEFORE UPDATE ON tradfi_candles
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS tradfi_no_delete BEFORE DELETE ON tradfi_candles
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
-CREATE TABLE IF NOT EXISTS missing_bars (
-    asset TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL, first_seen TEXT NOT NULL,
-    PRIMARY KEY (asset, interval, period_start)
-);
 """
 
 
@@ -47,25 +71,42 @@ def _txt(value: Decimal | None) -> str | None:
     return None if value is None else str(value)
 
 
-def _row_to_candle(row: tuple[object, ...]) -> Candle:
-    asset, interval, period_start, version, o, h, low, c, v, source, backfilled, gap_reason = row
-    return Candle(
-        asset=Asset(str(asset)),
-        interval=Interval(str(interval)),
-        period_start=datetime.fromisoformat(str(period_start)),
-        open=_dec(o if o is None else str(o)),
-        high=_dec(h if h is None else str(h)),
-        low=_dec(low if low is None else str(low)),
-        close=_dec(c if c is None else str(c)),
-        volume=_dec(v if v is None else str(v)),
-        source=None if source is None else Source(str(source)),
-        backfilled=bool(backfilled),
-        gap_reason=None if gap_reason is None else GapReason(str(gap_reason)),
-        version=int(str(version)),
-    )
+def _stamp(moment: datetime) -> str:
+    """Fixed width, so recorded times compare as text."""
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
-_COLUMNS = "asset, interval, period_start, version, open, high, low, close, volume, source, backfilled, gap_reason"
+def _period(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat()
+
+
+type _Row = tuple[Any, ...]
+
+_LATEST_PROVIDER = """
+SELECT period_start, version, open, high, low, close, volume, recorded_at FROM provider_bars b
+WHERE provider=:provider AND instrument=:instrument AND interval=:interval
+AND period_start>=:start AND period_start<:end
+AND version=(SELECT MAX(version) FROM provider_bars v WHERE v.provider=b.provider AND v.instrument=b.instrument
+AND v.interval=b.interval AND v.period_start=b.period_start AND v.recorded_at<=:known_at)
+ORDER BY period_start
+"""
+_LATEST_CURATED = """
+SELECT period_start, version, open, high, low, close, volume, source, backfilled, corrected, gap_reason, recorded_at
+FROM curated_bars b WHERE policy=:policy AND asset=:asset AND interval=:interval
+AND period_start>=:start AND period_start<:end
+AND version=(SELECT MAX(version) FROM curated_bars v WHERE v.policy=b.policy AND v.asset=b.asset
+AND v.interval=b.interval AND v.period_start=b.period_start AND v.recorded_at<=:known_at)
+ORDER BY period_start
+"""
+_EVER = "9999"
+
+
+def _ids(key: SeriesKey) -> tuple[str, str, str]:
+    return key.provider.value, key.instrument, key.interval.value
+
+
+def _after(candles: Sequence[Candle]) -> datetime:
+    return max(c.period_end for c in candles)
 
 
 class SqliteCandleStore:
@@ -77,96 +118,231 @@ class SqliteCandleStore:
     def close(self) -> None:
         self._conn.close()
 
-    async def put(self, candle: Candle) -> Candle | None:
+    async def _run[T](self, work: Callable[[], T]) -> T:
         async with self._lock:
-            return await asyncio.to_thread(self._put, candle)
+            return await asyncio.to_thread(work)
 
-    def _put(self, candle: Candle) -> Candle | None:
-        key = (candle.asset.value, candle.interval.value, candle.period_start.isoformat())
-        row = self._conn.execute(
-            f"SELECT {_COLUMNS} FROM candles WHERE asset=? AND interval=? AND period_start=? "  # noqa: S608
-            "ORDER BY version DESC LIMIT 1",
-            key,
-        ).fetchone()
-        current = _row_to_candle(row) if row else None
-        if current is not None:
-            if current.same_bar(candle):
-                return None
-            # A gap never replaces a priced bar; a backfill never replaces the primary's bar.
-            if candle.is_gap and not current.is_gap:
-                return None
-            if candle.backfilled and not current.backfilled and not current.is_gap:
-                return None
-        version = 1 if current is None else current.version + 1
-        self._conn.execute(
-            "INSERT INTO candles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                *key,
-                version,
-                _txt(candle.open),
-                _txt(candle.high),
-                _txt(candle.low),
-                _txt(candle.close),
-                _txt(candle.volume),
-                None if candle.source is None else candle.source.value,
-                int(candle.backfilled),
-                None if candle.gap_reason is None else candle.gap_reason.value,
-                datetime.now(UTC).isoformat(),
-            ),
-        )
-        return Candle(**{**candle.__dict__, "version": version})
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
 
-    async def latest(self, asset: Asset, interval: Interval, start: datetime, end: datetime) -> list[Candle]:
-        def query() -> list[Candle]:
-            rows = self._conn.execute(
-                f"SELECT {_COLUMNS} FROM candles c WHERE asset=? AND interval=? AND period_start>=? "  # noqa: S608
-                "AND period_start<? AND version=(SELECT MAX(version) FROM candles d WHERE d.asset=c.asset "
-                "AND d.interval=c.interval AND d.period_start=c.period_start) ORDER BY period_start",
-                (asset.value, interval.value, start.isoformat(), end.isoformat()),
-            ).fetchall()
-            return [_row_to_candle(r) for r in rows]
+    # Provider bars, as received.
 
-        async with self._lock:
-            return await asyncio.to_thread(query)
+    async def put_provider(self, key: SeriesKey, candles: Sequence[Candle], recorded_at: datetime) -> int:
+        def work() -> int:
+            if not candles:
+                return 0
+            current = self._provider(key, min(c.period_start for c in candles), _after(candles), None)
+            by_start = {c.period_start: c for c in current}
+            stored = 0
+            with self._transaction():
+                for c in candles:
+                    old = by_start.get(c.period_start)
+                    if old is not None and old.same_bar(c):
+                        continue
+                    self._conn.execute(
+                        "INSERT INTO provider_bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            key.provider.value,
+                            key.asset,
+                            key.instrument,
+                            key.interval.value,
+                            _period(c.period_start),
+                            1 if old is None else old.version + 1,
+                            _txt(c.open),
+                            _txt(c.high),
+                            _txt(c.low),
+                            _txt(c.close),
+                            _txt(c.volume),
+                            _stamp(recorded_at),
+                        ),
+                    )
+                    stored += 1
+            return stored
 
-    async def last_period_start(self, asset: Asset, interval: Interval) -> datetime | None:
-        async with self._lock:
-            row = self._conn.execute(
-                "SELECT MAX(period_start) FROM candles WHERE asset=? AND interval=? AND gap_reason IS NULL",
-                (asset.value, interval.value),
+        return await self._run(work)
+
+    async def provider_bars(
+        self, key: SeriesKey, start: datetime, end: datetime, known_at: datetime | None = None
+    ) -> list[Candle]:
+        return await self._run(lambda: self._provider(key, start, end, known_at))
+
+    def _provider(self, key: SeriesKey, start: datetime, end: datetime, known_at: datetime | None) -> list[Candle]:
+        rows = self._conn.execute(
+            _LATEST_PROVIDER,
+            {
+                "provider": key.provider.value,
+                "instrument": key.instrument,
+                "interval": key.interval.value,
+                "start": _period(start),
+                "end": _period(end),
+                "known_at": _EVER if known_at is None else _stamp(known_at),
+            },
+        ).fetchall()
+        return [
+            Candle(
+                asset=key.asset,
+                interval=key.interval,
+                period_start=datetime.fromisoformat(start_),
+                open=_dec(o),
+                high=_dec(h),
+                low=_dec(low),
+                close=_dec(c),
+                volume=_dec(v),
+                source=key.provider,
+                version=version,
+                recorded_at=datetime.fromisoformat(recorded),
+            )
+            for start_, version, o, h, low, c, v, recorded in rows
+        ]
+
+    async def first_provider_bar(self, key: SeriesKey) -> datetime | None:
+        def work() -> datetime | None:
+            row: _Row = self._conn.execute(
+                "SELECT MIN(period_start) FROM provider_bars WHERE provider=? AND instrument=? AND interval=?",
+                _ids(key),
             ).fetchone()
-        return None if row is None or row[0] is None else datetime.fromisoformat(row[0])
+            return None if row[0] is None else datetime.fromisoformat(row[0])
 
-    async def versions(self, asset: Asset, interval: Interval, period_start: datetime) -> list[Candle]:
-        async with self._lock:
+        return await self._run(work)
+
+    # Curated bars, one series per policy.
+
+    async def put_curated(self, policy: str, candles: Sequence[Candle], recorded_at: datetime) -> int:
+        """Store each candle as its `version`. One whose bar has changed since it was read is left out."""
+
+        def work() -> int:
+            stored = 0
+            with self._transaction():
+                for c in candles:
+                    key = (policy, c.asset, c.interval.value, _period(c.period_start))
+                    row: _Row = self._conn.execute(
+                        "SELECT MAX(version) FROM curated_bars "
+                        "WHERE policy=? AND asset=? AND interval=? AND period_start=?",
+                        key,
+                    ).fetchone()
+                    if c.version != (row[0] or 0) + 1:
+                        continue
+                    self._conn.execute(
+                        "INSERT INTO curated_bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            *key,
+                            c.version,
+                            _txt(c.open),
+                            _txt(c.high),
+                            _txt(c.low),
+                            _txt(c.close),
+                            _txt(c.volume),
+                            None if c.source is None else c.source.value,
+                            int(c.backfilled),
+                            int(c.corrected),
+                            None if c.gap_reason is None else c.gap_reason.value,
+                            _stamp(recorded_at),
+                        ),
+                    )
+                    stored += 1
+            return stored
+
+        return await self._run(work)
+
+    async def curated_bars(
+        self,
+        policy: str,
+        asset: Asset,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+        known_at: datetime | None = None,
+    ) -> list[Candle]:
+        def work() -> list[Candle]:
             rows = self._conn.execute(
-                f"SELECT {_COLUMNS} FROM candles WHERE asset=? AND interval=? AND period_start=? "  # noqa: S608
-                "ORDER BY version",
-                (asset.value, interval.value, period_start.isoformat()),
+                _LATEST_CURATED,
+                {
+                    "policy": policy,
+                    "asset": asset,
+                    "interval": interval.value,
+                    "start": _period(start),
+                    "end": _period(end),
+                    "known_at": _EVER if known_at is None else _stamp(known_at),
+                },
             ).fetchall()
-        return [_row_to_candle(r) for r in rows]
+            return [
+                Candle(
+                    asset=asset,
+                    interval=interval,
+                    period_start=datetime.fromisoformat(start_),
+                    open=_dec(o),
+                    high=_dec(h),
+                    low=_dec(low),
+                    close=_dec(c),
+                    volume=_dec(v),
+                    source=None if source is None else Source(source),
+                    backfilled=bool(backfilled),
+                    corrected=bool(corrected),
+                    gap_reason=None if gap is None else GapReason(gap),
+                    version=version,
+                    recorded_at=datetime.fromisoformat(recorded),
+                )
+                for start_, version, o, h, low, c, v, source, backfilled, corrected, gap, recorded in rows
+            ]
 
-    async def add_missing(self, bar: MissingBar) -> None:
-        async with self._lock:
+        return await self._run(work)
+
+    # Progress and missing bars: working state, not history.
+
+    async def load_state(self, key: SeriesKey) -> LoadState | None:
+        def work() -> LoadState | None:
+            row: _Row | None = self._conn.execute(
+                "SELECT loaded_to, complete FROM load_state WHERE provider=? AND instrument=? AND interval=?",
+                _ids(key),
+            ).fetchone()
+            return None if row is None else LoadState(datetime.fromisoformat(row[0]), bool(row[1]))
+
+        return await self._run(work)
+
+    async def set_load_state(self, key: SeriesKey, state: LoadState) -> None:
+        def work() -> None:
             self._conn.execute(
-                "INSERT OR IGNORE INTO missing_bars VALUES (?, ?, ?, ?)",
-                (bar.asset.value, bar.interval.value, bar.period_start.isoformat(), bar.first_seen.isoformat()),
+                "INSERT OR REPLACE INTO load_state VALUES (?,?,?,?,?)",
+                (*_ids(key), _period(state.loaded_to), int(state.complete)),
             )
 
-    async def missing(self, asset: Asset, interval: Interval) -> list[MissingBar]:
-        async with self._lock:
-            rows = self._conn.execute(
-                "SELECT period_start, first_seen FROM missing_bars WHERE asset=? AND interval=? ORDER BY period_start",
-                (asset.value, interval.value),
-            ).fetchall()
-        return [MissingBar(asset, interval, datetime.fromisoformat(p), datetime.fromisoformat(f)) for p, f in rows]
+        await self._run(work)
 
-    async def resolve_missing(self, bar: MissingBar) -> None:
-        async with self._lock:
-            self._conn.execute(
-                "DELETE FROM missing_bars WHERE asset=? AND interval=? AND period_start=?",
-                (bar.asset.value, bar.interval.value, bar.period_start.isoformat()),
+    async def add_missing(self, key: SeriesKey, bars: Sequence[MissingBar]) -> None:
+        def work() -> None:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO missing_provider_bars VALUES (?,?,?,?,?)",
+                [(*_ids(key), _period(b.period_start), _stamp(b.first_seen)) for b in bars],
             )
+
+        await self._run(work)
+
+    async def missing(self, key: SeriesKey) -> list[MissingBar]:
+        def work() -> list[MissingBar]:
+            rows = self._conn.execute(
+                "SELECT period_start, first_seen FROM missing_provider_bars "
+                "WHERE provider=? AND instrument=? AND interval=? ORDER BY period_start",
+                _ids(key),
+            ).fetchall()
+            return [MissingBar(datetime.fromisoformat(p), datetime.fromisoformat(f)) for p, f in rows]
+
+        return await self._run(work)
+
+    async def resolve_missing(self, key: SeriesKey, period_starts: Sequence[datetime]) -> None:
+        def work() -> None:
+            self._conn.executemany(
+                "DELETE FROM missing_provider_bars WHERE provider=? AND instrument=? AND interval=? AND period_start=?",
+                [(*_ids(key), _period(p)) for p in period_starts],
+            )
+
+        await self._run(work)
 
     # Trad-fi daily candles (H2), keyed by instrument and session date.
 

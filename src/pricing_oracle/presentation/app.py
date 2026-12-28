@@ -1,4 +1,5 @@
-"""HTTP interface: H1 price series, H2 trad-fi series, E1 price updates as server-sent events, health."""
+"""HTTP interface: H1 price series, H2 trad-fi series, C1 catalogue, C2 price policies, E1 price updates as server-sent
+events, health."""
 
 from __future__ import annotations
 
@@ -10,23 +11,29 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..application.event_path import PricePublisher
-from ..application.historic_path import HistoricService, RangeTooLong, Series, SourceUnavailable
-from ..application.ports import QuoteFeed
+from ..application.historic_path import HistoricService, RangeTooLong, Series, SeriesNotOffered, SourceUnavailable
+from ..application.instruments import InstrumentRegistry
+from ..application.ports import Clock, QuoteFeed
+from ..application.schedule import HistorySchedule
 from ..application.tradfi_path import TradFiSeries, TradFiService, UnknownInstrument
 from ..domain.candles import Candle, Interval
-from ..domain.prices import Asset, PriceUpdated
+from ..domain.catalogue import HOUSE, CollateralStatus, MarketConfig
+from ..domain.prices import PriceUpdated, Source
 from ..domain.tradfi import TradFiCandle
 
 log = logging.getLogger(__name__)
+
+FAILURE_SHOWN_FOR = timedelta(minutes=15)
 
 CORRELATION_HEADER = "X-Correlation-ID"
 PSAS_SERIES = "OP-0104"
@@ -35,18 +42,19 @@ PSAS_EVENTS = "OP-0103"
 
 @dataclass
 class Container:
+    config: MarketConfig
+    registry: InstrumentRegistry
     publisher: PricePublisher
     historic: HistoricService
+    clock: Clock
     quote_feeds: list[QuoteFeed] = field(default_factory=list)
-    history_start: dict[Interval, datetime] = field(
-        default_factory=lambda: {
-            Interval.HOUR: datetime(2023, 1, 1, tzinfo=UTC),
-            Interval.DAY: datetime(2020, 1, 1, tzinfo=UTC),
-        }
-    )
-    ingest_interval_seconds: float = 3600.0
+    refresh_every: timedelta = timedelta(hours=1)
     run_background: bool = True
     tradfi: TradFiService | None = None
+    supervisor: Supervisor = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.supervisor = Supervisor(self.clock)
 
 
 def _ts(value: datetime | None) -> str | None:
@@ -60,13 +68,19 @@ def _dec(value: object) -> str | None:
 def candle_json(candle: Candle) -> dict[str, Any]:
     return {
         "period_start": _ts(candle.period_start),
+        "period_end": _ts(candle.period_end),
         "open": _dec(candle.open),
         "high": _dec(candle.high),
         "low": _dec(candle.low),
         "close": _dec(candle.close),
         "volume": _dec(candle.volume),
         "source": None if candle.source is None else candle.source.value,
+        "version": candle.version,
+        "recorded_at": _ts(candle.recorded_at),
+        "is_closed": True,
         "backfilled": candle.backfilled,
+        "corrected": candle.corrected,
+        "incomplete": False,
         "is_gap": candle.is_gap,
         "gap_reason": None if candle.gap_reason is None else candle.gap_reason.value,
     }
@@ -74,11 +88,15 @@ def candle_json(candle: Candle) -> dict[str, Any]:
 
 def series_json(series: Series) -> dict[str, Any]:
     return {
-        "asset": series.asset.value,
+        "asset": series.asset,
         "interval": series.interval.value,
+        "policy": series.policy,
+        "policy_versions": series.policy_versions,
+        "provider": None if series.provider is None else series.provider.value,
         "candles": [candle_json(c) for c in series.candles],
         "latest_event_time": _ts(series.latest_event_time),
         "stale": series.stale,
+        "history_status": series.history_status.value,
     }
 
 
@@ -111,7 +129,10 @@ def tradfi_series_json(series: TradFiSeries) -> dict[str, Any]:
 
 def update_json(update: PriceUpdated) -> dict[str, Any]:
     return {
-        "asset": update.asset.value,
+        "asset": update.asset,
+        "policy": update.policy,
+        "policy_version": update.policy_version,
+        "stream_id": update.stream_id,
         "mid": str(update.mid),
         "bid": str(update.bid),
         "ask": str(update.ask),
@@ -121,6 +142,26 @@ def update_json(update: PriceUpdated) -> dict[str, Any]:
         "sequence": update.sequence,
         "stale": update.stale,
         "divergent": update.divergent,
+        "last_trade_price": _dec(update.last_trade_price),
+        "last_trade_time": _ts(update.last_trade_time),
+    }
+
+
+def catalogue_json(config: MarketConfig, registry: InstrumentRegistry) -> dict[str, Any]:
+    """Contract C1. `available` is false when no live instrument of the asset can be used (AC-05)."""
+    return {
+        "config_version": config.config_version,
+        "assets": [
+            {**asset.model_dump(mode="json"), "available": registry.available(asset)} for asset in config.assets
+        ],
+    }
+
+
+def policies_json(config: MarketConfig) -> dict[str, Any]:
+    """Contract C2, every version."""
+    return {
+        "config_version": config.config_version,
+        "policies": [policy.model_dump(mode="json") for policy in config.policies],
     }
 
 
@@ -154,21 +195,72 @@ def _error_body(request: Request, error: OracleError) -> JSONResponse:
     )
 
 
-async def _ingest_forever(container: Container) -> None:
-    while True:
-        for asset in Asset:
-            for interval in Interval:
-                try:
-                    await container.historic.catch_up(asset, interval, container.history_start[interval])
-                except Exception:
-                    log.exception("ingest failed for %s %s", asset, interval)
+@dataclass
+class Supervisor:
+    """Runs a background job for good: a failure is logged, reported in health, and followed by a restart."""
+
+    clock: Clock
+    restart_seconds: float = 5.0
+    failures: dict[str, datetime] = field(default_factory=dict)
+
+    async def keep(self, name: str, job: Callable[[], Awaitable[None]]) -> None:
+        while True:
+            try:
+                await job()
+            except Exception:
+                log.exception("%s stopped; restarting", name)
+            self.failures[name] = self.clock.now()
+            await asyncio.sleep(self.restart_seconds)
+
+    def recent(self) -> list[str]:
+        now = self.clock.now()
+        return sorted(name for name, at in self.failures.items() if now - at < FAILURE_SHOWN_FOR)
+
+
+async def _ingest_tradfi(container: Container) -> None:
+    while container.tradfi is not None:
+        for instrument in container.tradfi.instruments:
+            try:
+                await container.tradfi.ingest(instrument)
+            except Exception:
+                log.exception("trad-fi ingest failed for %s", instrument)
+        await asyncio.sleep(3600)
+
+
+async def _run_background(container: Container) -> None:
+    """Prices, history and trad-fi run apart, so a fault in one cannot stop the others."""
+    # Checked first, so one bad market cannot stop a venue's whole subscription (AC-05).
+    await container.registry.refresh()
+    schedule = HistorySchedule(container.historic, container.registry, container.clock, container.refresh_every)
+    supervisor = container.supervisor
+    async with asyncio.TaskGroup() as group:
+        group.create_task(supervisor.keep("live prices", lambda: container.publisher.run(container.quote_feeds)))
+        group.create_task(supervisor.keep("history", schedule.run))
         if container.tradfi is not None:
-            for instrument in container.tradfi.instruments:
-                try:
-                    await container.tradfi.ingest(instrument)
-                except Exception:
-                    log.exception("trad-fi ingest failed for %s", instrument)
-        await asyncio.sleep(container.ingest_interval_seconds)
+            group.create_task(supervisor.keep("trad-fi", lambda: _ingest_tradfi(container)))
+
+
+def _moments(params: QueryParams, names: tuple[str, ...], violations: list[tuple[str, str]]) -> dict[str, datetime]:
+    """The time parameters, in UTC. `from` is required."""
+    moments = {}
+    for name in names:
+        raw = params.get(name)
+        if raw is None:
+            if name == "from":
+                violations.append(("from", "Required"))
+            continue
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            violations.append((name, "An ISO 8601 time with a UTC offset"))
+            continue
+        if moment.tzinfo is None:
+            violations.append((name, "An ISO 8601 time with a UTC offset"))
+        elif not 1970 < moment.year < 2200:
+            violations.append((name, "Between 1971 and 2199"))
+        else:
+            moments[name] = moment.astimezone(UTC)
+    return moments
 
 
 def create_app(container: Container) -> FastAPI:
@@ -176,8 +268,7 @@ def create_app(container: Container) -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         tasks: list[asyncio.Task[None]] = []
         if container.run_background:
-            tasks.append(asyncio.create_task(container.publisher.run(container.quote_feeds), name="event-path"))
-            tasks.append(asyncio.create_task(_ingest_forever(container), name="historic-ingest"))
+            tasks.append(asyncio.create_task(_run_background(container), name="background"))
         try:
             yield
         finally:
@@ -221,42 +312,45 @@ def create_app(container: Container) -> FastAPI:
         violations: list[tuple[str, str]] = [
             (n, "Not accepted by this contract")
             for n in params
-            if n not in {"asset", "interval", "from", "to", "source"}
+            if n not in {"asset", "interval", "from", "to", "policy", "provider", "known_at", "include_forming"}
         ]
-        if "source" in params:
-            violations.append(("source", "A single-source series is not offered in v0.1; the hierarchy applies"))
-        asset = interval = start = end = None
-        try:
-            asset = Asset(params.get("asset", ""))
-        except ValueError:
-            violations.append(("asset", "One of BTC, ETH, SOL"))
+        asset = params.get("asset", "")
+        if container.config.asset(asset) is None:
+            violations.append(("asset", "Not in the asset catalogue"))
+        interval = provider = None
         try:
             interval = Interval(params.get("interval", ""))
         except ValueError:
-            violations.append(("interval", "One of 1h, 1d"))
-        for name in ("from", "to"):
-            raw = params.get(name)
-            if raw is None:
-                if name == "from":
-                    violations.append(("from", "Required"))
-                continue
+            violations.append(("interval", "One of 1h, 1d; 4h and 1w are not built yet"))
+        policy = params.get("policy", HOUSE)
+        if policy not in container.config.policy_ids:
+            violations.append(("policy", "Not a price policy"))
+        if "provider" in params:
+            if "policy" in params:
+                violations.append(("provider", "Not together with policy"))
             try:
-                moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if moment.tzinfo is None:
-                    raise ValueError
+                provider = Source(params["provider"])
             except ValueError:
-                violations.append((name, "An ISO 8601 time with a UTC offset"))
-                continue
-            if name == "from":
-                start = moment
-            else:
-                end = moment
-        if violations or asset is None or interval is None or start is None:
+                violations.append(("provider", "Not a provider"))
+        if params.get("include_forming", "false") != "false":
+            violations.append(("include_forming", "The bar in progress is not served yet"))
+        moments = _moments(params, ("from", "to", "known_at"), violations)
+        if violations or interval is None:
             raise OracleError(
                 400, "INVALID_REQUEST", "Invalid price series request", psas_op=PSAS_SERIES, violations=violations
             )
         try:
-            series = await container.historic.series(asset, interval, start, end)
+            series = await container.historic.series(
+                asset,
+                interval,
+                moments["from"],
+                moments.get("to"),
+                policy=policy,
+                provider=provider,
+                known_at=moments.get("known_at"),
+            )
+        except SeriesNotOffered as exc:
+            raise OracleError(422, "SERIES_NOT_OFFERED", str(exc), psas_op=PSAS_SERIES) from exc
         except RangeTooLong as exc:
             raise OracleError(
                 400, "INVALID_REQUEST", str(exc), psas_op=PSAS_SERIES, violations=[("to", str(exc))]
@@ -265,9 +359,15 @@ def create_app(container: Container) -> FastAPI:
             raise OracleError(
                 400, "INVALID_REQUEST", str(exc), psas_op=PSAS_SERIES, violations=[("from", str(exc))]
             ) from exc
-        except SourceUnavailable as exc:
-            raise OracleError(503, "DEPENDENCY_UNAVAILABLE", str(exc), psas_op=PSAS_SERIES, retryable=True) from exc
         return JSONResponse(series_json(series))
+
+    @app.get("/v1/asset-catalogue")
+    async def asset_catalogue() -> JSONResponse:
+        return JSONResponse(catalogue_json(container.config, container.registry))
+
+    @app.get("/v1/price-policies")
+    async def price_policies() -> JSONResponse:
+        return JSONResponse(policies_json(container.config))
 
     @app.get("/v1/tradfi-series")
     async def tradfi_series(request: Request) -> JSONResponse:
@@ -282,22 +382,8 @@ def create_app(container: Container) -> FastAPI:
             violations.append(("instrument", "Required"))
         if params.get("interval", "") != "1d":
             violations.append(("interval", "Only 1d in this version"))
-        moments: dict[str, datetime] = {}
-        for name in ("from", "to"):
-            raw = params.get(name)
-            if raw is None:
-                if name == "from":
-                    violations.append(("from", "Required"))
-                continue
-            try:
-                moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if moment.tzinfo is None:
-                    raise ValueError
-            except ValueError:
-                violations.append((name, "An ISO 8601 time with a UTC offset"))
-                continue
-            moments[name] = moment
-        if violations or "from" not in moments:
+        moments = _moments(params, ("from", "to"), violations)
+        if violations:
             raise OracleError(
                 400, "INVALID_REQUEST", "Invalid trad-fi series request", psas_op=PSAS_SERIES, violations=violations
             )
@@ -329,12 +415,27 @@ def create_app(container: Container) -> FastAPI:
         return StreamingResponse(frames(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health() -> dict[str, Any]:
+        problems = [
+            {"provider": provider.value, "asset": asset, "reason": reason}
+            for provider, asset, reason in container.registry.problems()
+        ]
+        empty = [
+            {"provider": key.provider.value, "asset": key.asset, "interval": key.interval.value}
+            for key in container.historic.empty_histories()
+        ]
+        failing = container.supervisor.recent()
+        return {
+            "status": "degraded" if failing or empty else "ok",
+            "restarted_jobs": failing,
+            "unusable_instruments": problems,
+            "empty_histories": empty,
+        }
 
     @app.get("/ready")
     async def ready() -> JSONResponse:
-        fresh = [u for u in container.publisher.latest() if not u.stale]
+        accepted = {a.symbol for a in container.config.assets if a.collateral_status is CollateralStatus.ACCEPTED}
+        fresh = [u for u in container.publisher.latest() if u.policy == HOUSE and u.asset in accepted and not u.stale]
         body = {"status": "ready" if fresh else "starting", "assets_with_fresh_price": len(fresh)}
         return JSONResponse(body, status_code=200 if fresh else 503)
 

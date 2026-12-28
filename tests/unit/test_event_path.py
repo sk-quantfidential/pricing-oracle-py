@@ -6,13 +6,13 @@ import asyncio
 from decimal import Decimal
 
 from pricing_oracle.application.event_path import PricePublisher
-from pricing_oracle.domain.prices import Asset, PricePolicy, Source, SourceHierarchy
+from pricing_oracle.domain.prices import Source
 
-from ..conftest import FakeClock, quote
+from ..conftest import FakeClock, market, quote
 
 
 def publisher(clock: FakeClock) -> PricePublisher:
-    return PricePublisher(SourceHierarchy(), PricePolicy(), clock)
+    return PricePublisher(market(), clock)
 
 
 class TestSelection:
@@ -58,9 +58,8 @@ class TestSelection:
         assert update.stale and update.mid == Decimal(95000)
         assert update.sequence == first.sequence + 1
 
-    def test_act_mdp_14_source_outside_hierarchy_is_rejected(self, clock: FakeClock) -> None:
-        hierarchy = SourceHierarchy(event={Asset.BTC: (Source.DERIBIT,)})
-        pub = PricePublisher(hierarchy, PricePolicy(), clock)
+    def test_act_mdp_14_source_outside_every_policy_is_rejected(self, clock: FakeClock) -> None:
+        pub = PricePublisher(market(live={"BTC": ["deribit"]}), clock)
         assert not pub.receive(quote(Source.COINBASE))
         assert not pub.receive(quote(Source.YAHOO))
         assert pub.counters[Source.COINBASE].rejected == 1
@@ -80,15 +79,15 @@ class TestPublishing:
         pub = publisher(clock)
         for seq, mid in enumerate(["95000", "95010", "95020"], start=1):
             pub.receive(quote(mid=mid, seq=seq))
-        pub.receive(quote(mid="3400", asset=Asset.ETH))
+        pub.receive(quote(mid="3400", asset="ETH"))
         updates = pub.tick()
-        assert sorted((u.asset, u.mid) for u in updates) == [(Asset.BTC, Decimal(95020)), (Asset.ETH, Decimal(3400))]
+        assert sorted((u.asset, u.mid) for u in updates) == [("BTC", Decimal(95020)), ("ETH", Decimal(3400))]
         assert pub.tick() == []  # nothing changed, nothing sent
 
     def test_sequence_increases_per_asset(self, clock: FakeClock) -> None:
         pub = publisher(clock)
         pub.receive(quote(mid="95000", seq=1))
-        pub.receive(quote(mid="3400", asset=Asset.ETH))
+        pub.receive(quote(mid="3400", asset="ETH"))
         pub.tick()
         pub.receive(quote(mid="95001", seq=2))
         [btc] = pub.tick()
@@ -112,13 +111,54 @@ class TestPublishing:
         feed = pub.subscribe()
         pending = asyncio.ensure_future(anext(feed))
         await asyncio.sleep(0)
-        for seq in range(1, 200):
+        for seq in range(1, 600):
             pub.receive(quote(mid=str(90000 + seq), seq=seq))
             pub.tick()
         received = [await pending]
-        while received[-1].mid != Decimal(90199):
+        while received[-1].mid != Decimal(90599):
             received.append(await asyncio.wait_for(anext(feed), 1))
         await feed.aclose()
-        # The buffer holds 64: older events were dropped, the newest arrived.
-        assert len(received) <= 65
+        # The buffer holds 256: older events were dropped, the newest arrived.
+        assert len(received) <= 257
         assert [u.sequence for u in received] == sorted(u.sequence for u in received)
+
+
+class TestPolicies:
+    def test_act_acp_03_each_policy_prices_the_asset_from_its_own_source(self, clock: FakeClock) -> None:
+        term = {"policy_id": "coinbase-only", "live_providers": {"BTC": ["coinbase"]}}
+        pub = PricePublisher(market(extra_policies=(term,)), clock)
+        pub.receive(quote(Source.DERIBIT, "95000"))
+        pub.receive(quote(Source.COINBASE, "95100"))
+        prices = {u.policy: (u.source, u.mid, u.sequence) for u in pub.tick()}
+        assert prices == {
+            "house": (Source.DERIBIT, Decimal(95000), 1),
+            "coinbase-only": (Source.COINBASE, Decimal(95100), 1),
+        }
+
+    def test_act_acp_04_a_one_provider_policy_never_switches(self, clock: FakeClock) -> None:
+        term = {"policy_id": "coinbase-only", "live_providers": {"BTC": ["coinbase"]}}
+        pub = PricePublisher(market(extra_policies=(term,)), clock)
+        pub.receive(quote(Source.COINBASE, "95100"))
+        pub.tick()
+        clock.advance(seconds=61)
+        pub.receive(quote(Source.DERIBIT, "95000", at=clock.now()))
+        prices = {u.policy: u for u in pub.tick()}
+        assert prices["house"].source is Source.DERIBIT and not prices["house"].stale
+        only = prices["coinbase-only"]
+        assert (only.source, only.mid, only.stale) == (Source.COINBASE, Decimal(95100), True)
+
+    def test_a_restart_changes_the_stream_id(self, clock: FakeClock) -> None:
+        before, after = publisher(clock), publisher(clock)
+        for pub in (before, after):
+            pub.receive(quote())
+        [old], [new] = before.tick(), after.tick()
+        assert old.sequence == new.sequence == 1 and old.stream_id != new.stream_id
+
+
+def test_an_old_price_is_stale_even_if_ticking_has_stopped(clock: FakeClock) -> None:
+    pub = PricePublisher(market(), clock)
+    pub.receive(quote())
+    pub.tick()
+    assert [u.stale for u in pub.latest()] == [False]
+    clock.advance(minutes=2)
+    assert [u.stale for u in pub.latest()] == [True]
