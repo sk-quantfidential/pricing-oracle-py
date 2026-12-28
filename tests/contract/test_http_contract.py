@@ -180,6 +180,7 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
     container.publisher.receive(quote(Source.DERIBIT, "95000", seq=1))
     container.publisher.receive(quote(Source.OKX, "97000", seq=1))
     container.publisher.tick()
+    container.publisher.keep_alive_seconds = 0.05  # the client leaves once it has seen one
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
     events: list[tuple[str, dict[str, Any]]] = []
@@ -192,6 +193,9 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
         if message["type"] == "http.response.start":
             status.append(message["status"])
         elif message.get("body"):
+            if message["body"] == b": keep-alive\n\n":
+                inbox.put_nowait({"type": "http.disconnect"})
+                return
             for frame in message["body"].decode().strip().split("\n\n"):
                 lines = dict(line.split(": ", 1) for line in frame.splitlines())
                 events.append((lines["event"], json.loads(lines["data"])))
@@ -201,8 +205,6 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
                 container.publisher.bar_changed(
                     BarChanged("BTC", "house", Interval.HOUR, T0 - HOUR, 1, T0, ChangeReason.CLOSED)
                 )
-            if len(events) >= 4:
-                inbox.put_nowait({"type": "http.disconnect"})
 
     scope = {
         "type": "http",
@@ -220,9 +222,9 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
     }
     await asyncio.wait_for(app(scope, receive, send), 3)
     assert status == [200]
-    assert [name for name, _ in events] == ["config", "price", "price", "bar"]
+    assert [name for name, _ in events] == ["config", "price", "bar", "price"]
     assert events[0][1] == {"config_version": "test"}
-    assert events[3][1] == {
+    assert events[2][1] == {
         "asset": "BTC",
         "policy": "house",
         "interval": "1h",
@@ -248,7 +250,7 @@ async def test_price_updates_stream(parts: tuple[Container, FakeCandleFeed, Fake
         "last_trade_price": None,
         "last_trade_time": None,
     }
-    assert (events[2][1]["mid"], events[2][1]["sequence"]) == ("95100", 2)
+    assert (events[3][1]["mid"], events[3][1]["sequence"]) == ("95100", 2)
     assert container.publisher.subscriber_count == 0
 
 

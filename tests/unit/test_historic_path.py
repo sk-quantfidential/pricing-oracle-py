@@ -466,6 +466,26 @@ class TestBarInProgress:
         await asyncio.sleep(0.01)
         assert (await svc.series("BTC", H1, START, include_forming=True)).forming is not None
         assert coinbase.formed == 1
+        # While the next read is slow the bar just read is shown, but not once it is old.
+        coinbase.hold_forming = asyncio.Event()
+        clock.advance(seconds=30)
+        assert (await svc.series("BTC", H1, START, include_forming=True)).forming is not None
+        clock.advance(seconds=1)
+        assert (await svc.series("BTC", H1, START, include_forming=True)).forming is None
+
+    async def test_a_read_that_never_answers_is_given_up_and_tried_again(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        coinbase = feed(Source.COINBASE, *ALL)
+        svc = service(store, clock, coinbase)
+        svc.forming_limit_seconds = 0.01
+        await load(svc)
+        clock.advance(minutes=1)
+        coinbase.hold_forming = asyncio.Event()
+        assert (await svc.series("BTC", H1, START, include_forming=True)).forming is None
+        coinbase.hold_forming = None
+        clock.advance(seconds=10)
+        assert (await svc.series("BTC", H1, START, include_forming=True)).forming is not None
 
     async def test_it_is_read_at_most_every_ten_seconds(self, store: SqliteCandleStore, clock: FakeClock) -> None:
         coinbase = feed(Source.COINBASE, *ALL)
@@ -510,6 +530,26 @@ class TestBarChanged:
         assert (changes[2].period_start, changes[2].reason) == (ALL[2], ChangeReason.REPAIRED)
         await svc.advance(key())
         assert len(changes) == 3
+
+    async def test_a_load_is_announced_even_if_its_end_fails_once(
+        self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        changes: list[BarChanged] = []
+        monkeypatch.setattr("pricing_oracle.application.historic_path.CHUNK", 5)
+        svc = service(store, clock, feed(Source.COINBASE, *ALL))
+        svc.on_change = changes.append
+        assert not await svc.advance(key())
+        put = store.put_curated
+
+        async def fail(*_: object) -> int:
+            raise sqlite3.OperationalError("disk full")
+
+        monkeypatch.setattr(store, "put_curated", fail)
+        with pytest.raises(sqlite3.OperationalError):
+            await svc.advance(key())
+        monkeypatch.setattr(store, "put_curated", put)
+        assert await svc.advance(key())
+        assert (START, ChangeReason.LOADED) in [(c.period_start, c.reason) for c in changes]
 
     async def test_a_load_that_changes_nothing_in_a_policy_says_nothing_about_it(
         self, store: SqliteCandleStore, clock: FakeClock

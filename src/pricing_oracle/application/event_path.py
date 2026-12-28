@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field, replace
 
@@ -19,7 +20,8 @@ from .ports import Clock, QuoteFeed
 
 log = logging.getLogger(__name__)
 
-SUBSCRIBER_BUFFER = 256
+# Bar changes that may wait for one subscriber.
+BAR_CHANGES_KEPT = 256
 # A stream with nothing to say says so this often, so a consumer can tell a quiet oracle from a lost one.
 KEEP_ALIVE_SECONDS = 15.0
 
@@ -32,20 +34,32 @@ class KeepAlive:
 type StreamEvent = PriceUpdated | BarChanged | KeepAlive
 
 
-@dataclass(eq=False)
 class _Subscriber:
-    """A slow subscriber loses the oldest prices, because a newer one follows. A bar change is never repeated, so
-    losing one ends the stream; the consumer connects again and reads the bars anew (contract E4)."""
+    """What waits for one subscriber. A slow one skips prices, but always gets the newest of each asset and policy,
+    because a quiet market may send no other for a long time. A bar change is never repeated, so one that no longer fits
+    ends the stream; the consumer connects again and reads the bars anew (contract E4)."""
 
-    queue: asyncio.Queue[StreamEvent] = field(default_factory=lambda: asyncio.Queue(maxsize=SUBSCRIBER_BUFFER))
-    lost_a_bar: bool = False
+    def __init__(self) -> None:
+        self._prices: dict[tuple[str, Asset], PriceUpdated] = {}
+        self._bars: deque[BarChanged] = deque()
+        self._waiting = asyncio.Event()
+        self.lost_a_bar = False
 
-    def offer(self, event: StreamEvent) -> None:
-        if self.lost_a_bar:
-            return
-        if self.queue.full():
-            self.lost_a_bar = isinstance(self.queue.get_nowait(), BarChanged)
-        self.queue.put_nowait(event)
+    def offer(self, event: PriceUpdated | BarChanged) -> None:
+        if isinstance(event, PriceUpdated):
+            self._prices[event.policy, event.asset] = event
+        elif len(self._bars) < BAR_CHANGES_KEPT:
+            self._bars.append(event)
+        else:
+            self.lost_a_bar = True
+        self._waiting.set()
+
+    async def next(self) -> PriceUpdated | BarChanged:
+        await self._waiting.wait()
+        event = self._bars.popleft() if self._bars else self._prices.pop(next(iter(self._prices)))
+        if not self._bars and not self._prices:
+            self._waiting.clear()
+        return event
 
 
 @dataclass
@@ -108,7 +122,7 @@ class PricePublisher:
         """Contract E4, on the same stream as the prices."""
         self._send(change)
 
-    def _send(self, event: StreamEvent) -> None:
+    def _send(self, event: PriceUpdated | BarChanged) -> None:
         for subscriber in list(self._subscribers):
             subscriber.offer(event)
 
@@ -181,7 +195,7 @@ class PricePublisher:
         try:
             while not subscriber.lost_a_bar:
                 try:
-                    event: StreamEvent = await asyncio.wait_for(subscriber.queue.get(), self.keep_alive_seconds)
+                    event: StreamEvent = await asyncio.wait_for(subscriber.next(), self.keep_alive_seconds)
                 except TimeoutError:
                     event = KeepAlive()
                 yield event

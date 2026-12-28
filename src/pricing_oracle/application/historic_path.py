@@ -40,6 +40,10 @@ EMPTY_RETRY = timedelta(hours=6)
 FORMING_EVERY = timedelta(seconds=10)
 # How long a query waits for that read. Stored history is never held up for longer.
 FORMING_WAIT_SECONDS = 1.0
+# One held from an earlier read is shown for this long; a slow provider must not make an old one look current.
+FORMING_KEPT = timedelta(seconds=30)
+# A read that has not answered by then has failed.
+FORMING_LIMIT_SECONDS = 10.0
 # How far back to look for the provider of the latest closed bar when the range asked for holds none.
 LATEST_BAR_SEARCH = 200
 
@@ -87,6 +91,7 @@ class HistoricService:
     # Told of every change to a curated series (contract E4).
     on_change: Callable[[BarChanged], None] | None = None
     forming_wait_seconds: float = FORMING_WAIT_SECONDS
+    forming_limit_seconds: float = FORMING_LIMIT_SECONDS
     _forming: dict[SeriesKey, tuple[datetime, Candle | None]] = field(default_factory=dict)
     _forming_reads: dict[SeriesKey, asyncio.Task[None]] = field(default_factory=dict)
     # What a first load has changed in each policy's series so far: the first bar, and the end of the last.
@@ -173,7 +178,7 @@ class HistoricService:
         self._resumed.discard(key)
         await self._curate_everywhere(key, again, end, announce=state.complete)
         self._resumed.add(key)
-        if done and not state.complete:
+        if done:
             self._announce_loaded(key)
         return done
 
@@ -402,7 +407,7 @@ class HistoricService:
 
     async def _bar_in_progress(self, key: SeriesKey | None) -> Candle | None:
         """The provider's unfinished bar. Never stored. All queries share one read, which goes on in the background
-        when it is slow; meanwhile they get the bar read before it, or none."""
+        when it is slow; meanwhile they get the bar read just before it, or none."""
         if key is None or not self.usable(key):
             return None
         held = self._forming.get(key)
@@ -412,13 +417,15 @@ class HistoricService:
                 read = asyncio.create_task(self._read_forming(key), name=f"forming-{key.instrument}")
                 self._forming_reads[key] = read
             await asyncio.wait({read}, timeout=self.forming_wait_seconds)
-        _, bar = self._forming.get(key, (None, None))
-        return bar if bar is not None and bar.period_start == key.interval.floor(self.clock.now()) else None
+        now = self.clock.now()
+        read_at, bar = self._forming.get(key, (now, None))
+        current = bar is not None and bar.period_start == key.interval.floor(now) and now - read_at <= FORMING_KEPT
+        return bar if current else None
 
     async def _read_forming(self, key: SeriesKey) -> None:
         bar = None
         try:
-            async with asyncio.timeout(FORMING_EVERY.total_seconds()):
+            async with asyncio.timeout(self.forming_limit_seconds):
                 bar = await self.feeds[key.provider].forming(key, self.clock.now())
         except Exception:
             log.warning("%s gave no bar in progress for %s", key.provider, key.instrument)

@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from pricing_oracle.application.event_path import KeepAlive, PricePublisher
+from pricing_oracle.application.event_path import BAR_CHANGES_KEPT, KeepAlive, PricePublisher
 from pricing_oracle.domain.candles import BarChanged, ChangeReason, Interval
 from pricing_oracle.domain.catalogue import MarketConfig
 from pricing_oracle.domain.prices import PriceUpdated, Source
@@ -122,9 +122,26 @@ class TestPublishing:
         while received[-1].mid != Decimal(90599):
             received.append(await asyncio.wait_for(anext(feed), 1))
         await feed.aclose()
-        # The buffer holds 256: older events were dropped, the newest arrived.
-        assert len(received) <= 257
-        assert [u.sequence for u in received] == sorted(u.sequence for u in received)
+        assert len(received) == 1  # the ones before it were skipped
+
+    async def test_a_slow_subscriber_still_gets_the_last_price_of_a_quiet_asset(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        feed = pub.subscribe()
+        pending = asyncio.ensure_future(anext(feed))
+        await asyncio.sleep(0)
+        pub.receive(quote(seq=1))
+        pub.receive(quote(mid="3400", asset="ETH", seq=1))
+        pub.tick()
+        await pending
+        for seq in range(2, 600):
+            pub.receive(quote(mid=str(90000 + seq), seq=seq))
+            pub.tick()
+        rest = [await asyncio.wait_for(anext(feed), 1) for _ in range(2)]
+        await feed.aclose()
+        assert {u.asset: u.mid for u in rest if isinstance(u, PriceUpdated)} == {
+            "BTC": Decimal(90599),
+            "ETH": Decimal(3400),
+        }
 
     async def test_losing_a_bar_change_ends_the_stream(self, clock: FakeClock) -> None:
         pub = publisher(clock)
@@ -134,10 +151,8 @@ class TestPublishing:
         pub.receive(quote(seq=1))
         pub.tick()
         await pending
-        pub.bar_changed(BarChanged("BTC", "house", Interval.HOUR, T0, 1, T0 + HOUR, ChangeReason.CLOSED))
-        for seq in range(2, 300):
-            pub.receive(quote(mid=str(90000 + seq), seq=seq))
-            pub.tick()
+        for version in range(BAR_CHANGES_KEPT + 1):
+            pub.bar_changed(BarChanged("BTC", "house", Interval.HOUR, T0, version, T0 + HOUR, ChangeReason.REPAIRED))
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(anext(feed), 1)
         assert pub.subscriber_count == 0
