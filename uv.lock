@@ -134,7 +134,7 @@ dependencies = [
 [[package]]
 name = "coinbase-client-gw"
 version = "0.1.0"
-source = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ead22ee4c2a95fc2c4888dc6b7dc78f3367d708a#ead22ee4c2a95fc2c4888dc6b7dc78f3367d708a" }
+source = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ffd1a6da1f85e1b210486c9ea149091df1dac3a2#ffd1a6da1f85e1b210486c9ea149091df1dac3a2" }
 dependencies = [
     { name = "client-gw-core" },
     { name = "httpx" },
@@ -455,7 +455,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ead22ee4c2a95fc2c4888dc6b7dc78f3367d708a" },
+    { name = "coinbase-client-gw", git = "https://github.com/sk-quantfidential/coinbase-client-gw-py?rev=ffd1a6da1f85e1b210486c9ea149091df1dac3a2" },
     { name = "deribit-client-gw", git = "https://github.com/sk-quantfidential/deribit-py-ws-gw?rev=8e2478652f90da6f5e63b21ed0d747ea03474e7c" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "okx-client-gw", git = "https://github.com/sk-quantfidential/okx-client-gw-py?rev=faa10b79960974882b690c35799380a4e1d4e2eb" },

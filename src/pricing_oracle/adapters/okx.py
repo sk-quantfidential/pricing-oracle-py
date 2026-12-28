@@ -9,6 +9,7 @@ resubscribe reconnects.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from datetime import UTC, datetime
@@ -18,6 +19,8 @@ from ..application.ports import FetchResult
 from ..domain.candles import Candle, Interval, SeriesKey
 from ..domain.prices import Asset, Quote, Source
 from .bars import to_candle
+
+log = logging.getLogger(__name__)
 
 OKX_UNKNOWN_INSTRUMENT = "51001"
 BARS = {Interval.HOUR: "1H", Interval.DAY: "1Dutc"}
@@ -105,7 +108,11 @@ class OkxInstrumentChecker:
 
 
 class OkxQuoteFeed:
-    """One ticker subscription per instrument, merged. The ticker's millisecond `ts` orders messages."""
+    """One ticker subscription per market that can be used now, merged; `ts` in milliseconds orders messages.
+
+    Each market reconnects on its own, so one that OKX refuses does not cut the others off. The feed ends when the set
+    of usable markets changes, and the publisher subscribes again.
+    """
 
     source = Source.OKX
 
@@ -113,34 +120,49 @@ class OkxQuoteFeed:
         self,
         connect: Callable[[], AbstractAsyncContextManager[OkxTickers]],
         instruments: Callable[[], Mapping[Asset, str]],
+        *,
+        retry_seconds: float = 5.0,
     ) -> None:
         self._connect = connect
         self._instruments = instruments
+        self._retry = retry_seconds
 
     async def quotes(self) -> AsyncIterator[Quote]:
+        instruments = dict(self._instruments())
         queue: asyncio.Queue[Quote] = asyncio.Queue(maxsize=256)
+        pumps = [asyncio.create_task(self._pump(asset, name, queue)) for asset, name in instruments.items()]
+        try:
+            while instruments and self._instruments() == instruments:
+                try:
+                    quote = await asyncio.wait_for(queue.get(), self._retry)
+                except TimeoutError:
+                    continue
+                yield quote
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
 
-        async def pump(asset: Asset, instrument: str) -> None:
-            async with self._connect() as stream:
-                async for ticker in stream.stream_tickers(instrument):
-                    event_time = _utc(ticker.ts)
-                    await queue.put(
-                        Quote(
-                            asset=asset,
-                            source=Source.OKX,
-                            bid=ticker.bid_px,
-                            ask=ticker.ask_px,
-                            event_time=event_time,
-                            ingestion_time=datetime.now(UTC),
-                            source_sequence=int(event_time.timestamp() * 1000),
-                            last_trade_price=ticker.last,
-                            last_trade_time=event_time,
+    async def _pump(self, asset: Asset, instrument: str, queue: asyncio.Queue[Quote]) -> None:
+        while True:
+            try:
+                async with self._connect() as stream:
+                    async for ticker in stream.stream_tickers(instrument):
+                        event_time = _utc(ticker.ts)
+                        await queue.put(
+                            Quote(
+                                asset=asset,
+                                source=Source.OKX,
+                                bid=ticker.bid_px,
+                                ask=ticker.ask_px,
+                                event_time=event_time,
+                                ingestion_time=datetime.now(UTC),
+                                source_sequence=int(event_time.timestamp() * 1000),
+                                last_trade_price=ticker.last,
+                                last_trade_time=event_time,
+                            )
                         )
-                    )
-            raise ConnectionError(f"OKX ticker stream for {asset} ended")
-
-        async with asyncio.TaskGroup() as group:
-            for asset, instrument in self._instruments().items():
-                group.create_task(pump(asset, instrument))
-            while True:
-                yield await queue.get()
+                log.warning("OKX ticker stream for %s ended; reconnecting", instrument)
+            except Exception as exc:
+                log.warning("OKX ticker stream for %s failed; reconnecting: %s", instrument, exc)
+            await asyncio.sleep(self._retry)

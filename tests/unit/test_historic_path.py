@@ -389,3 +389,22 @@ class TestProvidersThatGiveNothing:
         assert (await svc.series("BTC", H1, T0)).candles == []
         clock.advance(minutes=5)
         assert [c.source for c in (await svc.series("BTC", H1, T0)).candles] == [Source.OKX]
+
+
+async def test_a_policy_has_no_gaps_before_its_own_providers_or_start(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    config = market(
+        extra_policies=(
+            {
+                "policy_id": "okx-only",
+                "effective_from": ALL[2].isoformat(),
+                "live_providers": {"BTC": ["okx"]},
+                "history_providers": {"BTC": ["okx"]},
+            },
+        )
+    )
+    svc = service(store, clock, feed(Source.COINBASE, *ALL), feed(Source.OKX, *ALL[4:], close="101"), config=config)
+    await load(svc)
+    shown = (await svc.series("BTC", H1, START, T0, policy="okx-only")).candles
+    assert [(c.period_start, c.is_gap) for c in shown] == [(ALL[4], False), (ALL[5], False)]

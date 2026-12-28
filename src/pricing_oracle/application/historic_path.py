@@ -235,7 +235,6 @@ class HistoricService:
         providers: dict[Source, _ProviderView] = {}
         for key in self._offered(asset, interval):
             providers[key.provider] = await self._view(key, periods[0], periods[-1] + interval.delta)
-        listed = [v.first for v in providers.values() if v.first is not None]
         existing = {
             c.period_start: c
             for c in await self.store.curated_bars(policy, asset, interval, periods[0], periods[-1] + interval.delta)
@@ -243,9 +242,10 @@ class HistoricService:
         changed: list[Candle] = []
         for period in periods:
             order = [key.provider for key in self._order(policy, asset, interval, period)]
-            if not order or not listed or period < min(listed):
-                continue
             views = [providers[p] for p in order]
+            # Before the first bar of any provider the policy names, it had no price to miss.
+            if not any(v.first is not None and v.first <= period for v in views):
+                continue
             rank = next((i for i, v in enumerate(views) if period in v.bars), None)
             primary = views[0]
             just_closed = period + interval.delta + self.grace > now
@@ -312,7 +312,7 @@ class HistoricService:
             candles = await self.store.curated_bars(policy, asset, interval, start, end, known_at)
             if known_at is None and not loading:
                 candles = await self._with_gaps(
-                    candles, asset, interval, start, min(end, interval.floor(now - self.grace))
+                    candles, policy, asset, interval, start, min(end, interval.floor(now - self.grace))
                 )
             versions = self._versions_in_force(policy, start, end)
         latest = latest_event_time(candles)
@@ -329,16 +329,14 @@ class HistoricService:
         )
 
     async def _with_gaps(
-        self, candles: list[Candle], asset: Asset, interval: Interval, start: datetime, end: datetime
+        self, candles: list[Candle], policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime
     ) -> list[Candle]:
         """Show a period nobody has delivered as a gap. It is not stored while a provider may still have the bar."""
-        firsts = [await self.store.first_provider_bar(key) for key in self._offered(asset, interval)]
-        listed = min((f for f in firsts if f is not None), default=None)
-        if listed is None:
-            return candles
+        firsts = {k.provider: await self.store.first_provider_bar(k) for k in self._offered(asset, interval)}
         bars = {c.period_start: c for c in candles}
-        for period in interval.starts(max(start, listed), end):
-            if period not in bars:
+        for period in interval.starts(start, end):
+            listed = [firsts[k.provider] for k in self._order(policy, asset, interval, period)]
+            if period not in bars and any(first is not None and first <= period for first in listed):
                 bars[period] = replace(Candle.gap(asset, interval, period, GapReason.NO_SOURCE), version=0)
         return [bars[p] for p in sorted(bars)]
 

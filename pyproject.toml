@@ -20,7 +20,7 @@ dependencies = [
 
 [tool.uv.sources]
 # Coinbase and OKX are pinned to commits of their open pull requests; repin to main once those merge.
-coinbase-client-gw = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py", rev = "ead22ee4c2a95fc2c4888dc6b7dc78f3367d708a" }
+coinbase-client-gw = { git = "https://github.com/sk-quantfidential/coinbase-client-gw-py", rev = "ffd1a6da1f85e1b210486c9ea149091df1dac3a2" }
 okx-client-gw = { git = "https://github.com/sk-quantfidential/okx-client-gw-py", rev = "faa10b79960974882b690c35799380a4e1d4e2eb" }
 # Deribit and Yahoo are pinned to commits on their main branches.
 deribit-client-gw = { git = "https://github.com/sk-quantfidential/deribit-py-ws-gw", rev = "8e2478652f90da6f5e63b21ed0d747ea03474e7c" }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -137,10 +138,39 @@ async def test_okx_quotes_map_instrument_price_and_ms_sequence() -> None:
     assert q.source_sequence == int(T0.timestamp() * 1000)
     assert (q.last_trade_price, q.last_trade_time) == (Decimal(3400), T0)
     assert streams.subscribed == ["ETH-USDT"]
-    # The stream then ends, which the feed reports as a dropped connection so the publisher resubscribes.
-    with pytest.raises(ExceptionGroup) as raised:
-        await anext(quotes)
-    assert raised.group_contains(ConnectionError)
+    await quotes.aclose()
+
+
+async def test_okx_quotes_end_when_the_usable_markets_change() -> None:
+    markets: dict[str, str] = {}
+    streams = FakeOkxStreams({m: [OkxTicker(T0, Decimal(1), Decimal(2))] for m in ("BTC-USDT", "ETH-USDT")})
+    feed = OkxQuoteFeed(streams.connect, lambda: markets, retry_seconds=0.01)
+    # All suspended: end, so that the publisher asks again, instead of waiting on nothing.
+    async with asyncio.timeout(1):
+        assert [q async for q in feed.quotes()] == []
+        markets = {"BTC": "BTC-USDT"}
+        quotes = feed.quotes()
+        assert (await anext(quotes)).asset == "BTC"
+        markets = {"BTC": "BTC-USDT", "ETH": "ETH-USDT"}
+        assert [q async for q in quotes] == []
+        quotes = feed.quotes()
+        assert {(await anext(quotes)).asset for _ in range(2)} == {"BTC", "ETH"}
+        await quotes.aclose()
+
+
+async def test_an_okx_market_that_is_refused_does_not_stop_the_others() -> None:
+    class Refuses(FakeOkxStreams):
+        async def stream_tickers(self, inst_id: str | None = None) -> AsyncIterator[Any]:
+            if inst_id == "OLD-USDT":
+                raise ConnectionError("no such market")
+            async for ticker in super().stream_tickers(inst_id):
+                yield ticker
+
+    streams = Refuses({"BTC-USDT": [OkxTicker(T0, Decimal(1), Decimal(2))]})
+    feed = OkxQuoteFeed(streams.connect, lambda: {"OLD": "OLD-USDT", "BTC": "BTC-USDT"}, retry_seconds=0.01)
+    quotes = feed.quotes()
+    assert [(await anext(quotes)).asset for _ in range(3)] == ["BTC"] * 3  # reconnects after each stream ends
+    await quotes.aclose()
 
 
 @dataclass
