@@ -32,13 +32,15 @@ class TestShippedFile:
             entry = asset.instrument(Source.COINBASE)
             assert entry is not None and entry.instrument == f"{asset.symbol}-USD"
 
-    def test_xrp_history_has_a_second_provider_but_its_live_price_does_not(self) -> None:
-        config = load_market_config()
-        okx = config.asset("XRP").instrument(Source.OKX)  # type: ignore[union-attr]
-        assert okx is not None and (okx.instrument, okx.live, okx.history) == ("XRP-USDT", False, True)
-        for policy in config.policy_versions("house"):
-            assert policy.history_providers["XRP"] == (Source.COINBASE, Source.OKX)
-            assert policy.live_providers["XRP"] == (Source.COINBASE,)
+    def test_xrp_was_closed_at_coinbase_when_it_returned_two_false_hours(self) -> None:
+        xrp = load_market_config().asset("XRP")
+        assert xrp is not None
+        coinbase = xrp.instrument(Source.COINBASE)
+        assert coinbase is not None
+        assert coinbase.was_closed(datetime(2023, 7, 1, tzinfo=UTC)) and coinbase.was_closed(
+            datetime(2023, 7, 10, tzinfo=UTC)
+        )
+        assert not coinbase.was_closed(datetime(2023, 7, 13, tzinfo=UTC))
 
     def test_act_acp_01_an_asset_is_added_by_configuration_alone(self, tmp_path: Path) -> None:
         data = load_market_config().model_dump(mode="json")

@@ -19,8 +19,7 @@
     {"symbol": "XRP", "name": "XRP", "collateral_status": "MONITOR_ONLY", "price_decimals": 4, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
        {"provider": "coinbase", "instrument": "XRP-USD", "quote": "USD", "live": true, "history": true,
-        "closed": [{"start": "2021-01-20T00:00:00Z", "end": "2023-07-13T00:00:00Z"}]},
-       {"provider": "okx", "instrument": "XRP-USDT", "quote": "USDT", "live": false, "history": true}]},
+        "closed": [{"start": "2021-01-20T00:00:00Z", "end": "2023-07-13T00:00:00Z"}]}]},
     {"symbol": "COMP", "name": "Compound", "collateral_status": "MONITOR_ONLY", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
        {"provider": "coinbase", "instrument": "COMP-USD", "quote": "USD", "live": true, "history": true}]},
@@ -61,7 +60,7 @@
        "BTC": ["coinbase", "deribit", "okx"],
        "ETH": ["coinbase", "deribit", "okx"],
        "SOL": ["coinbase", "deribit", "okx"],
-       "XRP": ["coinbase", "okx"],
+       "XRP": ["coinbase"],
        "COMP": ["coinbase"],
        "ZEC": ["coinbase"],
        "TAO": ["coinbase"],
@@ -88,7 +87,7 @@
        "BTC": ["coinbase", "deribit", "okx"],
        "ETH": ["coinbase", "deribit", "okx"],
        "SOL": ["coinbase", "deribit", "okx"],
-       "XRP": ["coinbase", "okx"],
+       "XRP": ["coinbase"],
        "COMP": ["coinbase"],
        "ZEC": ["coinbase"],
        "TAO": ["coinbase"],

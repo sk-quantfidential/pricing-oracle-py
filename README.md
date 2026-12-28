@@ -56,8 +56,8 @@ them outside DEVELOPMENT.
 
 - Coinbase: candles (historic primary) and ticker (event, third) through coinbase-client-gw.
 - Deribit: index price (event primary), polled once a second through deribit-client-gw. Deribit candles are deferred.
-- OKX: confirmed USDT spot candles (historic, third, or second for XRP; daily bars use `1Dutc`) and tickers (event, second) through
-  okx-client-gw. USDT is read as USD. XRP has no live price from OKX.
+- OKX: confirmed USDT spot candles (historic, third; daily bars use `1Dutc`) and tickers (event, second) through
+  okx-client-gw. USDT is read as USD.
 - Yahoo: daily trad-fi bars (H2, `GET /v1/tradfi-series`) through yfinance-client-gw, for the allowlist in
   `PO_TRADFI_INSTRUMENTS` (JSON symbol to currency). Missing NYSE sessions are gaps. Not a licensed feed:
   demonstration use only.
