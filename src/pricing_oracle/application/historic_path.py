@@ -231,6 +231,7 @@ class HistoricService:
         All of a policy's providers are asked, so that its series stays one block. A query that ends before the first
         date of them all is at most a reason to look an old first date up again.
         """
+        start = keys[0].interval.ceil(start)
         known = {k: (s, await self.store.first_date(k)) for k in keys if self.usable(k) and (s := await self._state(k))}
         too_early = all(first is not None and end <= first.day for _, first in known.values())
         reading: set[SeriesKey] = set()
@@ -240,7 +241,7 @@ class HistoricService:
             if not too_early and (first is None or first.day < state.loaded_from):
                 reading.add(key)
             if key in reading or self._outdated(first, start):
-                wish = (key.interval.ceil(start), end if too_early else NO_END)
+                wish = (start, end if too_early else NO_END)
                 held = self._older.get(key, wish)
                 merged = (min(wish[0], held[0]), max(wish[1], held[1]))
                 if self._older.get(key) != merged:
@@ -254,7 +255,12 @@ class HistoricService:
             if key in reading:
                 return True
             first = await self.store.first_date(key)
-            if self.usable(key) and first is not None and first.day <= start and await self.loaded(key):
+            if (
+                self.usable(key)
+                and first is not None
+                and first.day <= key.interval.ceil(start)
+                and await self.loaded(key)
+            ):
                 return False
         return False
 
@@ -507,6 +513,8 @@ class HistoricService:
         """Calculate what [start, end) lacks before `limit`, and when its market bars `changed`, the holes beside it.
         Nothing in `unread` is calculated: those bars may still come."""
         market = await self._market_bars(ref, before or start, max(limit, end))
+        if market:
+            limit = max(limit, market[-1].period_start)  # A hole between two market bars never waits.
         found = fill(ref, market, limit) if changed else fill(ref, market, min(limit, end), start)
         found = [c for c in found if not any(a <= c.period_start < b for a, b in unread)]
         return await self.store.put_calculated(ref, found, self.clock.now())
@@ -609,6 +617,7 @@ class HistoricService:
             raise ValueError("from must be before to, both with a UTC offset")
         if (interval.ceil(end) - interval.ceil(start)) / interval.delta > MAX_CANDLES_PER_CALL:
             raise RangeTooLong(f"At most {MAX_CANDLES_PER_CALL} candles per call; page by from")
+        older: set[SeriesKey] = set()
         if provider is not None:
             key = self.key(provider, asset, interval)
             if key is None or (provider not in self.feeds and await self.store.first_provider_bar(key) is None):
@@ -643,10 +652,13 @@ class HistoricService:
             shown_to = start if first_load else interval.floor(now - self.grace)
             versions = self._versions_in_force(policy, start, end)
         candles = overlay(market, await self.store.calculated_bars(ref, start, end, known_at))
-        if not include_calculated:
-            candles = [_gap(ref, c.period_start) if c.calculated else c for c in candles]
         if known_at is None:
             candles = _with_gaps(ref, candles, start if around.before else None, min(end, shown_to))
+            # A better provider may have the range but for a bar that one still being read can give.
+            unread = await self._unread(ref) if older and not loading else []
+            loading = loading or any(c.is_gap and a <= c.period_start < b for c in candles for a, b in unread)
+        if not include_calculated:
+            candles = [_gap(ref, c.period_start) if c.calculated else c for c in candles]
         latest = latest_event_time(candles)
         begins = [begin for k in keys if (begin := await self._first_available(k))]
         return Series(

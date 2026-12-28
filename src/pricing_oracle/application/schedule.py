@@ -86,13 +86,19 @@ class HistorySchedule:
         try:
             gaps = await self.history.old_gaps(key)
             failed: list[tuple[datetime, datetime]] = []
+            in_a_row = 0
             for start, end in gaps or ():
+                if in_a_row == 2:  # The provider is down. The rest is asked for next time.
+                    failed.append((start, end))
+                    continue
                 try:
                     async with self._turn(key.provider):
                         await self.history.check_gap(key, start, end)
+                    in_a_row = 0
                 except SourceUnavailable as exc:
                     log.warning("an old gap was not checked; will retry: %s", exc)
                     failed.append((start, end))
+                    in_a_row += 1
             if gaps is not None:
                 async with self._turn(key.provider):
                     await self.history.gaps_checked(key, failed)

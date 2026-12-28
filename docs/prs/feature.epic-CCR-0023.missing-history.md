@@ -18,7 +18,7 @@
 
 ## Testing
 
-Ruff, mypy strict and pytest pass. A separate review found nine faults (outages, two providers, a store from before);
+Ruff, mypy strict and pytest pass. A separate review found twelve faults in two rounds (outages, two providers, a store from before);
 all are fixed, each with a test, except load speed, which was measured. Run live against Coinbase and OKX: a repeated query makes no request, and the 904 days XRP
 was not traded on Coinbase (2021 to 2023) are filled and marked.
 

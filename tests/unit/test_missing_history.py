@@ -360,3 +360,58 @@ async def test_a_storage_fault_does_not_end_the_schedule(
     monkeypatch.setattr(store, "outdated_calculations", fails)
     _, schedule, _ = plan(store, clock, coinbase())
     await schedule.load(Source.COINBASE)
+
+
+async def test_a_query_between_two_hours_is_ready_once_the_next_hour_is_read(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    history, schedule, _ = plan(store, clock, coinbase())
+    await schedule.load(Source.COINBASE)
+    start = PRELOAD - DAY + timedelta(minutes=30)
+    assert (await history.series("BTC", H1, start, T0)).history_status is HistoryStatus.LOADING
+    await schedule.load(Source.COINBASE)
+    assert (await history.series("BTC", H1, start, T0)).history_status is HistoryStatus.READY
+    assert not history.older_wanted(Source.COINBASE).is_set()
+
+
+async def test_a_hole_is_calculated_while_the_next_provider_has_never_answered(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    hole = T0 - 5 * HOUR
+    okx = FakeCandleFeed(Source.OKX)
+    okx.fail = True
+    history, schedule, _ = plan(store, clock, coinbase(hole), okx)
+    for source in (Source.COINBASE, Source.OKX):
+        await schedule.load(source)
+    series = await history.series("BTC", H1, PRELOAD, include_calculated=True)
+    assert series.history_status is HistoryStatus.READY
+    assert [c.period_start for c in series.candles if c.calculated or c.is_gap] == [hole]
+    assert not any(c.is_gap for c in series.candles)
+
+
+async def test_a_hole_the_next_provider_may_fill_is_loading(store: SqliteCandleStore, clock: FakeClock) -> None:
+    hole, wanted = PRELOAD - 5 * HOUR, PRELOAD - DAY
+    okx = FakeCandleFeed(Source.OKX)
+    okx.hold(*H1.starts(LISTED, T0), close="101")
+    history, schedule, _ = plan(store, clock, coinbase(hole), okx)
+    for source in (Source.COINBASE, Source.OKX):
+        await schedule.load(source)
+    await history.series("BTC", H1, wanted, T0, provider=Source.COINBASE)
+    await schedule.load(Source.COINBASE)
+    assert (await history.series("BTC", H1, wanted, T0)).history_status is HistoryStatus.LOADING
+    await schedule.load(Source.OKX)
+    series = await history.series("BTC", H1, wanted, T0)
+    assert series.history_status is HistoryStatus.READY
+    assert [c.period_start for c in series.candles if c.source is Source.OKX] == [hole]
+
+
+async def test_old_gaps_are_left_alone_while_the_provider_is_down(store: SqliteCandleStore, clock: FakeClock) -> None:
+    feed = coinbase(*(LISTED + i * 13 * DAY + DAY for i in range(3)))
+    history, schedule, _ = plan(store, clock, feed, config=market(start=LISTED))
+    await schedule.load(Source.COINBASE)
+    clock.advance(days=31)
+    await history.advance(BTC)
+    feed.reset()
+    feed.fail = True
+    await schedule.load(Source.COINBASE)
+    assert len([r for r in btc_hours(feed) if r[0] < PRELOAD]) == 2
