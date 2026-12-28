@@ -9,17 +9,15 @@ resubscribe reconnects.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from ..application.ports import FetchResult
-from ..domain.candles import Candle, Interval
+from ..domain.candles import Candle, Interval, SeriesKey
 from ..domain.prices import Asset, Quote, Source
 
-INSTRUMENTS = {Asset.BTC: "BTC-USDT", Asset.ETH: "ETH-USDT", Asset.SOL: "SOL-USDT"}
-ASSETS = {inst: asset for asset, inst in INSTRUMENTS.items()}
 BARS = {Interval.HOUR: "1H", Interval.DAY: "1Dutc"}
 
 
@@ -58,15 +56,14 @@ class OkxCandleFeed:
             stack, self._stack, self._service = self._stack, None, None
             await stack.aclose()
 
-    async def fetch(
-        self, asset: Asset, interval: Interval, start: datetime, end: datetime, now: datetime
-    ) -> FetchResult:
+    async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
+        interval = key.interval
         if self._service is None:
             self._stack = AsyncExitStack()
             self._service = await self._stack.enter_async_context(self._connect())
         try:
             raw = await self._service.get_candles(
-                INSTRUMENTS[asset], self._bar(BARS[interval]), start_date=start, end_date=end
+                key.instrument, self._bar(BARS[interval]), start_date=start, end_date=end
             )
         except Exception:
             await self.close()
@@ -78,7 +75,7 @@ class OkxCandleFeed:
             if not c.confirm or not (start <= stamp < end) or stamp + interval.delta > now:
                 continue
             found[stamp] = Candle(
-                asset=asset,
+                asset=key.asset,
                 interval=interval,
                 period_start=stamp,
                 open=c.open,
@@ -98,17 +95,19 @@ class OkxQuoteFeed:
     source = Source.OKX
 
     def __init__(
-        self, connect: Callable[[], AbstractAsyncContextManager[OkxTickers]], assets: tuple[Asset, ...] = tuple(Asset)
+        self,
+        connect: Callable[[], AbstractAsyncContextManager[OkxTickers]],
+        instruments: Callable[[], Mapping[Asset, str]],
     ) -> None:
         self._connect = connect
-        self._assets = assets
+        self._instruments = instruments
 
     async def quotes(self) -> AsyncIterator[Quote]:
         queue: asyncio.Queue[Quote] = asyncio.Queue(maxsize=256)
 
-        async def pump(asset: Asset) -> None:
+        async def pump(asset: Asset, instrument: str) -> None:
             async with self._connect() as stream:
-                async for ticker in stream.stream_tickers(INSTRUMENTS[asset]):
+                async for ticker in stream.stream_tickers(instrument):
                     event_time = _utc(ticker.ts)
                     await queue.put(
                         Quote(
@@ -119,12 +118,14 @@ class OkxQuoteFeed:
                             event_time=event_time,
                             ingestion_time=datetime.now(UTC),
                             source_sequence=int(event_time.timestamp() * 1000),
+                            last_trade_price=ticker.last,
+                            last_trade_time=event_time,
                         )
                     )
             raise ConnectionError(f"OKX ticker stream for {asset} ended")
 
         async with asyncio.TaskGroup() as group:
-            for asset in self._assets:
-                group.create_task(pump(asset))
+            for asset, instrument in self._instruments().items():
+                group.create_task(pump(asset, instrument))
             while True:
                 yield await queue.get()

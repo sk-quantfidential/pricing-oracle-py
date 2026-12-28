@@ -1,4 +1,4 @@
-"""Stored candles on the historic path, with backfill and gaps (contract H1, §3.1)."""
+"""Stored candles on the historic path, with backfill and gaps (contract H1, §3.1, §3.2)."""
 
 from __future__ import annotations
 
@@ -57,6 +57,12 @@ class Candle:
     backfilled: bool = False
     gap_reason: GapReason | None = None
     version: int = 1
+    corrected: bool = False
+    recorded_at: datetime | None = None
+
+    @property
+    def period_end(self) -> datetime:
+        return self.period_start + self.interval.delta
 
     @property
     def is_gap(self) -> bool:
@@ -101,17 +107,26 @@ class Candle:
 
 
 @dataclass(frozen=True)
-class MissingBar:
-    """A closed interval the primary source has not delivered, and since when we have been waiting."""
+class SeriesKey:
+    """One provider's bars for one asset and interval."""
 
+    provider: Source
     asset: Asset
+    instrument: str
     interval: Interval
+
+
+@dataclass(frozen=True)
+class MissingBar:
+    """A closed interval the provider has not delivered, and since when we have been waiting."""
+
     period_start: datetime
     first_seen: datetime
 
 
-def latest_priced(candles: list[Candle]) -> datetime | None:
+def latest_event_time(candles: list[Candle]) -> datetime | None:
+    """`period_end` of the last priced candle. Freshness runs from the close, not the start (contract §2)."""
     for candle in reversed(candles):
         if not candle.is_gap:
-            return candle.period_start
+            return candle.period_end
     return None

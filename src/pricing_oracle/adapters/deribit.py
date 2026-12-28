@@ -10,15 +10,13 @@ Each call to `quotes()` opens its own connection, so the publisher's resubscribe
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
 from ..domain.prices import Asset, Quote, Source
-
-INDEXES = {Asset.BTC: "btc_usd", Asset.ETH: "eth_usd", Asset.SOL: "sol_usd"}
 
 
 class DeribitIndex(Protocol):
@@ -31,19 +29,19 @@ class DeribitIndexQuoteFeed:
     def __init__(
         self,
         connect: Callable[[], AbstractAsyncContextManager[DeribitIndex]],
+        instruments: Callable[[], Mapping[Asset, str]],
         *,
         poll_seconds: float = 1.0,
-        indexes: dict[Asset, str] | None = None,
     ) -> None:
         self._connect = connect
         self._poll = poll_seconds
-        self._indexes = indexes or INDEXES
+        self._instruments = instruments
         self._sequence = 0
 
     async def quotes(self) -> AsyncIterator[Quote]:
         async with self._connect() as service:
             while True:
-                for asset, index_name in self._indexes.items():
+                for asset, index_name in self._instruments().items():
                     answer = await service.get_index_price(index_name)
                     price = answer.index_price
                     if not isinstance(price, Decimal):

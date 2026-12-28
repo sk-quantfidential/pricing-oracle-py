@@ -5,6 +5,8 @@ from __future__ import annotations
 import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from functools import partial
 from typing import cast
 
 import uvicorn
@@ -20,15 +22,17 @@ from okx_client_gw.ports.http_client import OkxHttpClientProtocol
 from .adapters.clock import SystemClock
 from .adapters.coinbase import CoinbaseCandleFeed, CoinbaseQuoteFeed
 from .adapters.deribit import DeribitIndexQuoteFeed
+from .adapters.market_config import load_market_config
 from .adapters.okx import OkxCandleFeed, OkxQuoteFeed
 from .adapters.sqlite_store import SqliteCandleStore
 from .adapters.yahoo import YahooTradFiFeed
 from .application.event_path import PricePublisher
 from .application.historic_path import HistoricService
+from .application.instruments import InstrumentRegistry
 from .application.ports import CandleFeed, QuoteFeed
 from .application.tradfi_path import TradFiService
 from .config import Settings
-from .domain.prices import PricePolicy, Source, SourceHierarchy
+from .domain.prices import Source
 from .presentation.app import Container, create_app
 
 
@@ -57,28 +61,34 @@ async def _okx_tickers() -> AsyncIterator[OkxStreamingService]:
 
 def main() -> None:
     settings = Settings()
-    clock, hierarchy, policy = SystemClock(), SourceHierarchy(), PricePolicy()
+    clock, config = SystemClock(), load_market_config(settings.market_data_config_path)
+    registry = InstrumentRegistry(config)
     candle_feeds: dict[Source, CandleFeed] = {}
     quote_feeds: list[QuoteFeed] = []
     if settings.enable_coinbase:
-        candle_feeds[Source.COINBASE] = CoinbaseCandleFeed()
-        quote_feeds.append(CoinbaseQuoteFeed())
+        coinbase = CoinbaseCandleFeed()
+        candle_feeds[Source.COINBASE] = coinbase
+        registry.checkers[Source.COINBASE] = coinbase
+        quote_feeds.append(CoinbaseQuoteFeed(partial(registry.live, Source.COINBASE)))
     if settings.enable_deribit:
         # Event path only: the index has no candle history of its own (Deribit candles deferred).
-        quote_feeds.append(DeribitIndexQuoteFeed(_deribit))
+        quote_feeds.append(DeribitIndexQuoteFeed(_deribit, partial(registry.live, Source.DERIBIT)))
     if settings.enable_okx:
         candle_feeds[Source.OKX] = OkxCandleFeed(_okx_candles, bar_type=Bar)
-        quote_feeds.append(OkxQuoteFeed(_okx_tickers))
+        quote_feeds.append(OkxQuoteFeed(_okx_tickers, partial(registry.live, Source.OKX)))
     store = SqliteCandleStore(settings.candle_db_path)
     tradfi = (
         TradFiService(YahooTradFiFeed(), store, clock, settings.tradfi_instruments) if settings.enable_yahoo else None
     )
     container = Container(
-        publisher=PricePublisher(hierarchy, policy, clock),
-        historic=HistoricService(candle_feeds, store, hierarchy, clock, policy),
+        config=config,
+        registry=registry,
+        publisher=PricePublisher(config, clock),
+        historic=HistoricService(config, registry, candle_feeds, store, clock),
+        clock=clock,
         tradfi=tradfi,
         quote_feeds=quote_feeds,
-        ingest_interval_seconds=settings.ingest_interval_seconds,
+        refresh_every=timedelta(minutes=settings.refresh_minutes),
     )
     app = create_app(container)
 

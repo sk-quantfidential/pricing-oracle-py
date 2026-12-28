@@ -1,0 +1,71 @@
+{
+  "config_version": "2026-12-28.1",
+  "assets": [
+    {"symbol": "BTC", "name": "Bitcoin", "collateral_status": "ACCEPTED", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "BTC-USD", "quote": "USD", "live": true, "history": true},
+       {"provider": "deribit", "instrument": "btc_usd", "quote": "INDEX", "live": true, "history": false},
+       {"provider": "okx", "instrument": "BTC-USDT", "quote": "USDT", "live": true, "history": true}]},
+    {"symbol": "ETH", "name": "Ethereum", "collateral_status": "ACCEPTED", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "ETH-USD", "quote": "USD", "live": true, "history": true},
+       {"provider": "deribit", "instrument": "eth_usd", "quote": "INDEX", "live": true, "history": false},
+       {"provider": "okx", "instrument": "ETH-USDT", "quote": "USDT", "live": true, "history": true}]},
+    {"symbol": "SOL", "name": "Solana", "collateral_status": "ACCEPTED", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "SOL-USD", "quote": "USD", "live": true, "history": true},
+       {"provider": "deribit", "instrument": "sol_usd", "quote": "INDEX", "live": true, "history": false},
+       {"provider": "okx", "instrument": "SOL-USDT", "quote": "USDT", "live": true, "history": true}]},
+    {"symbol": "XRP", "name": "XRP", "collateral_status": "MONITOR_ONLY", "price_decimals": 4, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "XRP-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "COMP", "name": "Compound", "collateral_status": "MONITOR_ONLY", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "COMP-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "ZEC", "name": "Zcash", "collateral_status": "MONITOR_ONLY", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "ZEC-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "TAO", "name": "Bittensor", "collateral_status": "MONITOR_ONLY", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "TAO-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "HYPE", "name": "Hyperliquid", "collateral_status": "MONITOR_ONLY", "price_decimals": 3, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "HYPE-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "VVV", "name": "Venice Token", "collateral_status": "MONITOR_ONLY", "price_decimals": 3, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "VVV-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "STRK", "name": "Starknet", "collateral_status": "MONITOR_ONLY", "price_decimals": 4, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "STRK-USD", "quote": "USD", "live": true, "history": true}]},
+    {"symbol": "ADA", "name": "Cardano", "collateral_status": "MONITOR_ONLY", "price_decimals": 4, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
+     "instruments": [
+       {"provider": "coinbase", "instrument": "ADA-USD", "quote": "USD", "live": true, "history": true}]}
+  ],
+  "policies": [
+    {"policy_id": "house", "version": 1, "effective_from": "2020-01-01T00:00:00Z", "freshness_seconds": 60, "valuation_tolerance_seconds": 300, "divergence_pct": "1",
+     "live_providers": {
+       "BTC": ["deribit", "okx", "coinbase"],
+       "ETH": ["deribit", "okx", "coinbase"],
+       "SOL": ["deribit", "okx", "coinbase"],
+       "XRP": ["coinbase"],
+       "COMP": ["coinbase"],
+       "ZEC": ["coinbase"],
+       "TAO": ["coinbase"],
+       "HYPE": ["coinbase"],
+       "VVV": ["coinbase"],
+       "STRK": ["coinbase"],
+       "ADA": ["coinbase"]},
+     "history_providers": {
+       "BTC": ["coinbase", "deribit", "okx"],
+       "ETH": ["coinbase", "deribit", "okx"],
+       "SOL": ["coinbase", "deribit", "okx"],
+       "XRP": ["coinbase"],
+       "COMP": ["coinbase"],
+       "ZEC": ["coinbase"],
+       "TAO": ["coinbase"],
+       "HYPE": ["coinbase"],
+       "VVV": ["coinbase"],
+       "STRK": ["coinbase"],
+       "ADA": ["coinbase"]}}
+  ]
+}

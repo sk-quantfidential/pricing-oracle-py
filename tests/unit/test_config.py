@@ -19,3 +19,9 @@ def test_mtls_required_outside_development(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_development_defaults_to_localhost() -> None:
     assert Settings().host == "127.0.0.1"
+
+
+def test_refresh_must_divide_the_hour() -> None:
+    assert Settings(refresh_minutes=15).refresh_minutes == 15
+    with pytest.raises(ValueError, match="divide 60"):
+        Settings(refresh_minutes=25)

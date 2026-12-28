@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .domain.tradfi import DEFAULT_INSTRUMENTS
@@ -35,7 +35,17 @@ class Settings(BaseSettings):
     enable_yahoo: bool = True
     # Allowlist of Yahoo symbols and their currency, a Reference Data stand-in. JSON, e.g. {"IBIT": "USD"}.
     tradfi_instruments: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_INSTRUMENTS))
-    ingest_interval_seconds: int = 3600
+    # Asset catalogue and price policies; unset = the reviewed file shipped with the service.
+    market_data_config_path: Path | None = None
+    # How often history is refreshed, just after a UTC boundary. A divisor of 60, so every hourly close is met.
+    refresh_minutes: int = Field(default=60, ge=1, le=60)
+
+    @field_validator("refresh_minutes")
+    @classmethod
+    def _divides_the_hour(cls, value: int) -> int:
+        if 60 % value:
+            raise ValueError("PO_REFRESH_MINUTES must divide 60")
+        return value
 
     @model_validator(mode="after")
     def _mtls_outside_development(self) -> Settings:

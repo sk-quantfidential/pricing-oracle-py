@@ -11,11 +11,11 @@ from fastapi.testclient import TestClient
 from pricing_oracle.adapters.sqlite_store import SqliteCandleStore
 from pricing_oracle.application.event_path import PricePublisher
 from pricing_oracle.application.historic_path import HistoricService
+from pricing_oracle.application.instruments import InstrumentRegistry
 from pricing_oracle.application.tradfi_path import TradFiService
-from pricing_oracle.domain.prices import PricePolicy, SourceHierarchy
 from pricing_oracle.presentation.app import Container, create_app
 
-from ..conftest import FakeClock
+from ..conftest import FakeClock, market
 from ..unit.test_tradfi import AFTER_CLOSE, MON, THU, WED, FakeYahoo
 
 
@@ -24,10 +24,14 @@ def container(store: SqliteCandleStore) -> Container:
     clock = FakeClock(AFTER_CLOSE)
     yahoo = FakeYahoo()
     yahoo.hold(MON, WED, THU, close="6001.25")
-    hierarchy = SourceHierarchy()
+    config = market()
+    registry = InstrumentRegistry(config)
     return Container(
-        publisher=PricePublisher(hierarchy, PricePolicy(), clock),
-        historic=HistoricService({}, store, hierarchy, clock),
+        config=config,
+        registry=registry,
+        clock=clock,
+        publisher=PricePublisher(config, clock),
+        historic=HistoricService(config, registry, {}, store, clock),
         tradfi=TradFiService(yahoo, store, clock, {"^GSPC": "USD"}, history_start=MON),
         run_background=False,
     )
