@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
-from pricing_oracle.application.event_path import PricePublisher
-from pricing_oracle.domain.catalogue import MarketConfig
-from pricing_oracle.domain.prices import Source
+import pytest
 
-from ..conftest import FakeClock, market, quote
+from pricing_oracle.application.event_path import KeepAlive, PricePublisher
+from pricing_oracle.domain.candles import BarChanged, ChangeReason, Interval
+from pricing_oracle.domain.catalogue import MarketConfig
+from pricing_oracle.domain.prices import PriceUpdated, Source
+
+from ..conftest import HOUR, T0, FakeClock, market, quote
 
 
 def publisher(clock: FakeClock) -> PricePublisher:
@@ -122,6 +125,32 @@ class TestPublishing:
         # The buffer holds 256: older events were dropped, the newest arrived.
         assert len(received) <= 257
         assert [u.sequence for u in received] == sorted(u.sequence for u in received)
+
+    async def test_losing_a_bar_change_ends_the_stream(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        feed = pub.subscribe()
+        pending = asyncio.ensure_future(anext(feed))
+        await asyncio.sleep(0)
+        pub.receive(quote(seq=1))
+        pub.tick()
+        await pending
+        pub.bar_changed(BarChanged("BTC", "house", Interval.HOUR, T0, 1, T0 + HOUR, ChangeReason.CLOSED))
+        for seq in range(2, 300):
+            pub.receive(quote(mid=str(90000 + seq), seq=seq))
+            pub.tick()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(feed), 1)
+        assert pub.subscriber_count == 0
+
+    async def test_a_quiet_stream_says_it_is_there(self, clock: FakeClock) -> None:
+        pub = publisher(clock)
+        pub.keep_alive_seconds = 0.01
+        feed = pub.subscribe()
+        assert await asyncio.wait_for(anext(feed), 1) == KeepAlive()
+        pub.receive(quote())
+        pub.tick()
+        assert isinstance(await asyncio.wait_for(anext(feed), 1), PriceUpdated)
+        await feed.aclose()
 
 
 class TestPolicies:

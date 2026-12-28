@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -108,6 +109,8 @@ class FakeCandleFeed:
     fail: bool = False
     calls: int = 0
     formed: int = 0
+    # While set, `forming` does not answer until the event is.
+    hold_forming: asyncio.Event | None = None
     asked: list[tuple[datetime, datetime]] = field(default_factory=list)
     instruments: list[str] = field(default_factory=list)
 
@@ -130,6 +133,8 @@ class FakeCandleFeed:
 
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         self.formed += 1
+        if self.hold_forming is not None:
+            await self.hold_forming.wait()
         if self.fail:
             raise ConnectionError("down")
         return bar(key.interval.floor(now), self.source, "123", asset=key.asset)

@@ -100,6 +100,29 @@ async def test_okx_candle_client_reopens_after_a_failure() -> None:
     assert market.opened == 2
 
 
+async def test_a_failed_okx_read_does_not_break_the_one_beside_it() -> None:
+    class Slow(FakeOkxMarket):
+        reading = 0
+
+        async def get_candles(self, *args: Any, **kwargs: Any) -> list[Any]:
+            self.reading += 1
+            assert self.reading == 1, "two reads share the client"
+            await asyncio.sleep(0.01)
+            self.reading -= 1
+            return await super().get_candles(*args, **kwargs)
+
+    market = Slow([], fail=True)
+    feed = OkxCandleFeed(market.connect)
+    failed = asyncio.ensure_future(feed.forming(BTC, T0))
+    await asyncio.sleep(0)
+    beside = asyncio.ensure_future(feed.fetch(BTC, T0, T0 + HOUR, now=T0 + HOUR))
+    with pytest.raises(ConnectionError):
+        await failed
+    market.fail = False
+    assert (await beside).candles == []
+    assert market.opened == 2
+
+
 @dataclass
 class OkxTicker:
     ts: datetime

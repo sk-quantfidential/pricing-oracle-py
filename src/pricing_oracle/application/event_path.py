@@ -7,7 +7,6 @@ out-of-order event; without it, consumers would drop live prices until the count
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Iterable
@@ -21,8 +20,32 @@ from .ports import Clock, QuoteFeed
 log = logging.getLogger(__name__)
 
 SUBSCRIBER_BUFFER = 256
+# A stream with nothing to say says so this often, so a consumer can tell a quiet oracle from a lost one.
+KEEP_ALIVE_SECONDS = 15.0
 
-type StreamEvent = PriceUpdated | BarChanged
+
+@dataclass(frozen=True)
+class KeepAlive:
+    pass
+
+
+type StreamEvent = PriceUpdated | BarChanged | KeepAlive
+
+
+@dataclass(eq=False)
+class _Subscriber:
+    """A slow subscriber loses the oldest prices, because a newer one follows. A bar change is never repeated, so
+    losing one ends the stream; the consumer connects again and reads the bars anew (contract E4)."""
+
+    queue: asyncio.Queue[StreamEvent] = field(default_factory=lambda: asyncio.Queue(maxsize=SUBSCRIBER_BUFFER))
+    lost_a_bar: bool = False
+
+    def offer(self, event: StreamEvent) -> None:
+        if self.lost_a_bar:
+            return
+        if self.queue.full():
+            self.lost_a_bar = isinstance(self.queue.get_nowait(), BarChanged)
+        self.queue.put_nowait(event)
 
 
 @dataclass
@@ -37,9 +60,10 @@ class PricePublisher:
     config: MarketConfig
     clock: Clock
     stream_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    keep_alive_seconds: float = KEEP_ALIVE_SECONDS
     _latest_quotes: dict[Asset, dict[Source, Quote]] = field(default_factory=dict)
     _published: dict[tuple[str, Asset], PriceUpdated] = field(default_factory=dict)
-    _subscribers: set[asyncio.Queue[StreamEvent]] = field(default_factory=set)
+    _subscribers: set[_Subscriber] = field(default_factory=set)
     counters: dict[Source, FeedCounters] = field(default_factory=dict)
 
     def receive(self, quote: Quote) -> bool:
@@ -85,8 +109,8 @@ class PricePublisher:
         self._send(change)
 
     def _send(self, event: StreamEvent) -> None:
-        for queue in list(self._subscribers):
-            _offer(queue, event)
+        for subscriber in list(self._subscribers):
+            subscriber.offer(event)
 
     def _policies(self) -> list[PricePolicy]:
         now = self.clock.now()
@@ -149,16 +173,21 @@ class PricePublisher:
         ]
 
     async def subscribe(self) -> AsyncIterator[StreamEvent]:
-        """The latest price per asset and policy first, then live events. A slow subscriber loses the oldest."""
-        queue: asyncio.Queue[StreamEvent] = asyncio.Queue(maxsize=SUBSCRIBER_BUFFER)
+        """The latest price per asset and policy first, then live events. Ends when a bar change was lost."""
+        subscriber = _Subscriber()
         for update in self.latest():
-            _offer(queue, update)
-        self._subscribers.add(queue)
+            subscriber.offer(update)
+        self._subscribers.add(subscriber)
         try:
-            while True:
-                yield await queue.get()
+            while not subscriber.lost_a_bar:
+                try:
+                    event: StreamEvent = await asyncio.wait_for(subscriber.queue.get(), self.keep_alive_seconds)
+                except TimeoutError:
+                    event = KeepAlive()
+                yield event
+            log.warning("a subscriber was too slow and lost a bar change; its stream has ended")
         finally:
-            self._subscribers.discard(queue)
+            self._subscribers.discard(subscriber)
 
     @property
     def subscriber_count(self) -> int:
@@ -188,10 +217,3 @@ class PricePublisher:
                 log.exception("quote feed %s failed; resubscribing", feed.source)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
-
-
-def _offer(queue: asyncio.Queue[StreamEvent], update: StreamEvent) -> None:
-    if queue.full():
-        with contextlib.suppress(asyncio.QueueEmpty):
-            queue.get_nowait()
-    queue.put_nowait(update)

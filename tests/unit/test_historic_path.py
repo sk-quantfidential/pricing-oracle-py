@@ -426,6 +426,47 @@ class TestBarInProgress:
         assert await store.curated_bars("house", "BTC", H1, T0, T0 + HOUR) == []
         assert okx.formed == 0
 
+    async def test_act_mdp_24_it_follows_the_provider_that_gave_the_latest_bar(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        coinbase, okx = feed(Source.COINBASE, *ALL[:5]), feed(Source.OKX, *ALL, close="101")
+        svc = service(store, clock, coinbase, okx)
+        await load(svc)
+        clock.advance(minutes=10)
+        shown = await svc.series("BTC", H1, START, include_forming=True)
+        assert shown.candles[-1].source is Source.OKX
+        assert shown.forming is not None and shown.forming.source is Source.OKX
+        assert coinbase.formed == 0
+
+    async def test_a_range_without_a_closed_bar_still_has_it(self, store: SqliteCandleStore, clock: FakeClock) -> None:
+        svc = service(store, clock, feed(Source.COINBASE, *ALL), feed(Source.OKX, *ALL))
+        await load(svc)
+        clock.advance(minutes=1)
+        for provider, source in ((None, Source.COINBASE), (Source.OKX, Source.OKX)):
+            shown = await svc.series("BTC", H1, T0, provider=provider, include_forming=True)
+            assert shown.candles == []
+            assert shown.forming is not None and shown.forming.source is source
+
+    async def test_a_provider_that_hangs_does_not_hold_up_stored_history(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        coinbase = feed(Source.COINBASE, *ALL)
+        svc = service(store, clock, coinbase)
+        svc.forming_wait_seconds = 0.02
+        await load(svc)
+        clock.advance(minutes=1)
+        coinbase.hold_forming = asyncio.Event()
+        for _ in range(3):
+            async with asyncio.timeout(1):
+                shown = await svc.series("BTC", H1, START, include_forming=True)
+            assert (shown.forming, len(shown.candles)) == (None, 6)
+            clock.advance(seconds=11)
+        assert coinbase.formed == 1  # one read, shared, however long it takes
+        coinbase.hold_forming.set()
+        await asyncio.sleep(0.01)
+        assert (await svc.series("BTC", H1, START, include_forming=True)).forming is not None
+        assert coinbase.formed == 1
+
     async def test_it_is_read_at_most_every_ten_seconds(self, store: SqliteCandleStore, clock: FakeClock) -> None:
         coinbase = feed(Source.COINBASE, *ALL)
         svc = service(store, clock, coinbase)
@@ -469,3 +510,17 @@ class TestBarChanged:
         assert (changes[2].period_start, changes[2].reason) == (ALL[2], ChangeReason.REPAIRED)
         await svc.advance(key())
         assert len(changes) == 3
+
+    async def test_a_load_that_changes_nothing_in_a_policy_says_nothing_about_it(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
+        changes: list[BarChanged] = []
+        config = market(extra_policies=({"policy_id": "okx-only", "history_providers": {"BTC": ["okx"]}},))
+        coinbase, okx = feed(Source.COINBASE, *ALL), feed(Source.OKX, *ALL[2:])
+        svc = service(store, clock, coinbase, okx, config=config)
+        svc.on_change = changes.append
+        await load(svc)
+        assert [(c.policy, c.period_start, c.period_end, c.reason) for c in changes] == [
+            ("house", START, T0, ChangeReason.LOADED),
+            ("okx-only", ALL[2], T0, ChangeReason.LOADED),
+        ]

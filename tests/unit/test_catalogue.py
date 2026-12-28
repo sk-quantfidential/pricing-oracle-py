@@ -43,6 +43,14 @@ class TestShippedFile:
         path.write_text(json.dumps(data))
         assert InstrumentRegistry(load_market_config(path)).live(Source.COINBASE)["CBETH"] == "CBETH-USD"
 
+    def test_act_acp_09_a_longer_window_for_accepted_collateral_is_refused_at_start(self, tmp_path: Path) -> None:
+        data = load_market_config().model_dump(mode="json")
+        data["policies"][-1]["freshness_seconds_by_asset"]["BTC"] = 300
+        path = tmp_path / "market.json"
+        path.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="longer window"):
+            load_market_config(path)
+
 
 def _edit(change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
     data = market().model_dump(mode="json")

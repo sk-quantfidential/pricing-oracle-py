@@ -55,6 +55,8 @@ class OkxCandleFeed:
         self._bar = bar_type
         self._stack: AsyncExitStack | None = None
         self._service: OkxCandles | None = None
+        # One read at a time: a read that fails closes the client, which must not be in use by another.
+        self._turn = asyncio.Lock()
 
     async def close(self) -> None:
         if self._stack is not None:
@@ -81,16 +83,17 @@ class OkxCandleFeed:
         return next((to_candle(key, start, c) for c in raw if _utc(c.timestamp) == start), None)
 
     async def _read(self, key: SeriesKey, start: datetime, end: datetime) -> list[Any]:
-        if self._service is None:
-            self._stack = AsyncExitStack()
-            self._service = await self._stack.enter_async_context(self._connect())
-        try:
-            return await self._service.get_candles(
-                key.instrument, self._bar(BARS[key.interval]), start_date=start, end_date=end
-            )
-        except Exception:
-            await self.close()
-            raise
+        async with self._turn:
+            if self._service is None:
+                self._stack = AsyncExitStack()
+                self._service = await self._stack.enter_async_context(self._connect())
+            try:
+                return await self._service.get_candles(
+                    key.instrument, self._bar(BARS[key.interval]), start_date=start, end_date=end
+                )
+            except Exception:
+                await self.close()
+                raise
 
 
 class OkxInstruments(Protocol):

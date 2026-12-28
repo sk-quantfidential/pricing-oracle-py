@@ -38,6 +38,10 @@ CHUNK = 300
 EMPTY_RETRY = timedelta(hours=6)
 # The bar in progress is read from its provider at most this often.
 FORMING_EVERY = timedelta(seconds=10)
+# How long a query waits for that read. Stored history is never held up for longer.
+FORMING_WAIT_SECONDS = 1.0
+# How far back to look for the provider of the latest closed bar when the range asked for holds none.
+LATEST_BAR_SEARCH = 200
 
 
 class RangeTooLong(ValueError):
@@ -82,8 +86,11 @@ class HistoricService:
     grace: timedelta = field(default=SETTLE_TIME)
     # Told of every change to a curated series (contract E4).
     on_change: Callable[[BarChanged], None] | None = None
+    forming_wait_seconds: float = FORMING_WAIT_SECONDS
     _forming: dict[SeriesKey, tuple[datetime, Candle | None]] = field(default_factory=dict)
-    _forming_turn: dict[SeriesKey, asyncio.Lock] = field(default_factory=dict)
+    _forming_reads: dict[SeriesKey, asyncio.Task[None]] = field(default_factory=dict)
+    # What a first load has changed in each policy's series so far: the first bar, and the end of the last.
+    _load_changes: dict[tuple[str, SeriesKey], tuple[Candle, datetime]] = field(default_factory=dict)
     _empty: dict[SeriesKey, datetime] = field(default_factory=dict)
     _resumed: set[SeriesKey] = field(default_factory=set)
     _curating: dict[tuple[str, Asset, Interval], asyncio.Lock] = field(default_factory=dict)
@@ -167,7 +174,7 @@ class HistoricService:
         await self._curate_everywhere(key, again, end, announce=state.complete)
         self._resumed.add(key)
         if done and not state.complete:
-            await self._announce_loaded(key, end)
+            self._announce_loaded(key)
         return done
 
     def _history_start(self, key: SeriesKey) -> datetime:
@@ -224,24 +231,21 @@ class HistoricService:
     ) -> None:
         for policy in self.config.policy_ids:
             if start < end:
-                await self.curate(policy, key.asset, key.interval, start, end, announce=announce)
+                changed = await self.curate(policy, key.asset, key.interval, start, end, announce=announce)
+                if changed and not announce:
+                    first, _ = self._load_changes.get((policy, key), (changed[0], end))
+                    self._load_changes[policy, key] = (first, changed[-1].period_end)
 
-    async def _announce_loaded(self, key: SeriesKey, end: datetime) -> None:
-        """One event for a whole first load, not one for each chunk."""
-        first = await self.store.first_provider_bar(key)
-        if self.on_change is None or first is None:
-            return
+    def _announce_loaded(self, key: SeriesKey) -> None:
+        """One event for a whole first load, not one for each chunk, and only for the policies it changed. What was
+        stored before a restart is not named again: consumers read the bars anew when they connect again."""
         for policy in self.config.policy_ids:
-            if stored := await self.store.curated_bars(policy, key.asset, key.interval, first, end):
+            change = self._load_changes.pop((policy, key), None)
+            if change is not None and self.on_change is not None:
+                first, end = change
                 self.on_change(
                     BarChanged(
-                        key.asset,
-                        policy,
-                        key.interval,
-                        stored[0].period_start,
-                        stored[0].version,
-                        end,
-                        ChangeReason.LOADED,
+                        key.asset, policy, key.interval, first.period_start, first.version, end, ChangeReason.LOADED
                     )
                 )
 
@@ -255,7 +259,7 @@ class HistoricService:
         *,
         urgent: bool = False,
         announce: bool = True,
-    ) -> int:
+    ) -> list[Candle]:
         """Choose each period's bar by the policy's order (§3.1 steps 3 to 5). Returns the new versions stored.
 
         While the first provider may still deliver a bar, its place is left open unless `urgent` (a query needs it).
@@ -271,7 +275,7 @@ class HistoricService:
             self.on_change(
                 BarChanged(asset, policy, interval, first.period_start, first.version, last.period_end, reason)
             )
-        return len(changed)
+        return changed
 
     async def _curate(
         self, policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime, urgent: bool
@@ -376,29 +380,51 @@ class HistoricService:
             latest_event_time=latest,
             stale=latest is None or now - latest > interval.delta + self.grace,
             history_status=HistoryStatus.LOADING if loading else HistoryStatus.READY,
-            forming=await self._bar_in_progress(asset, interval, candles, now)
+            forming=await self._bar_in_progress(await self._forming_key(asset, interval, policy, provider, candles))
             if include_forming and known_at is None and start <= interval.floor(now) < end
             else None,
         )
 
-    async def _bar_in_progress(
-        self, asset: Asset, interval: Interval, candles: Sequence[Candle], now: datetime
-    ) -> Candle | None:
-        """The unfinished bar of the provider that gave the latest closed one. Never stored (contract §3)."""
+    async def _forming_key(
+        self, asset: Asset, interval: Interval, policy: str, provider: Source | None, candles: Sequence[Candle]
+    ) -> SeriesKey | None:
+        """The bar in progress comes from the provider of the series' latest closed bar (contract §3)."""
+        if provider is not None:
+            return self.key(provider, asset, interval)
         latest = next((c for c in reversed(candles) if not c.is_gap), None)
-        key = None if latest is None or latest.source is None else self.key(latest.source, asset, interval)
+        if latest is None:
+            current = interval.floor(self.clock.now())
+            recent = await self.store.curated_bars(
+                policy, asset, interval, current - LATEST_BAR_SEARCH * interval.delta, current
+            )
+            latest = next((c for c in reversed(recent) if not c.is_gap), None)
+        return None if latest is None or latest.source is None else self.key(latest.source, asset, interval)
+
+    async def _bar_in_progress(self, key: SeriesKey | None) -> Candle | None:
+        """The provider's unfinished bar. Never stored. All queries share one read, which goes on in the background
+        when it is slow; meanwhile they get the bar read before it, or none."""
         if key is None or not self.usable(key):
             return None
-        async with self._forming_turn.setdefault(key, asyncio.Lock()):
-            read_at, bar = self._forming.get(key, (None, None))
-            if read_at is None or now - read_at >= FORMING_EVERY:
-                try:
-                    bar = await self.feeds[key.provider].forming(key, now)
-                except Exception:
-                    log.warning("%s gave no bar in progress for %s", key.provider, key.instrument)
-                    bar = None
-                self._forming[key] = (now, bar)
-        return bar if bar is not None and bar.period_start == interval.floor(now) else None
+        held = self._forming.get(key)
+        if held is None or self.clock.now() - held[0] >= FORMING_EVERY:
+            read = self._forming_reads.get(key)
+            if read is None:
+                read = asyncio.create_task(self._read_forming(key), name=f"forming-{key.instrument}")
+                self._forming_reads[key] = read
+            await asyncio.wait({read}, timeout=self.forming_wait_seconds)
+        _, bar = self._forming.get(key, (None, None))
+        return bar if bar is not None and bar.period_start == key.interval.floor(self.clock.now()) else None
+
+    async def _read_forming(self, key: SeriesKey) -> None:
+        bar = None
+        try:
+            async with asyncio.timeout(FORMING_EVERY.total_seconds()):
+                bar = await self.feeds[key.provider].forming(key, self.clock.now())
+        except Exception:
+            log.warning("%s gave no bar in progress for %s", key.provider, key.instrument)
+        finally:
+            del self._forming_reads[key]
+        self._forming[key] = (self.clock.now(), bar)
 
     async def _with_gaps(
         self, candles: list[Candle], policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime

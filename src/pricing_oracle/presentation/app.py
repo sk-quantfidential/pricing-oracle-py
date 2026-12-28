@@ -20,14 +20,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ..application.event_path import PricePublisher
+from ..application.event_path import KeepAlive, PricePublisher
 from ..application.historic_path import HistoricService, RangeTooLong, Series, SeriesNotOffered, SourceUnavailable
 from ..application.instruments import InstrumentRegistry
 from ..application.ports import Clock, QuoteFeed
 from ..application.schedule import HistorySchedule
 from ..application.tradfi_path import TradFiSeries, TradFiService, UnknownInstrument
 from ..domain.candles import BarChanged, Candle, Interval
-from ..domain.catalogue import HOUSE, SYNTHETIC_HOUSE, CollateralStatus, MarketConfig
+from ..domain.catalogue import HOUSE, CollateralStatus, MarketConfig
 from ..domain.prices import PriceUpdated, Source
 from ..domain.tradfi import TradFiCandle
 
@@ -433,6 +433,8 @@ def create_app(container: Container) -> FastAPI:
             async for event in container.publisher.subscribe():
                 if isinstance(event, BarChanged):
                     yield _frame("bar", bar_changed_json(event))
+                elif isinstance(event, KeepAlive):
+                    yield b": keep-alive\n\n"
                 else:
                     yield _frame("price", update_json(event))
 
@@ -459,11 +461,7 @@ def create_app(container: Container) -> FastAPI:
     @app.get("/ready")
     async def ready() -> JSONResponse:
         accepted = {a.symbol for a in container.config.assets if a.collateral_status is CollateralStatus.ACCEPTED}
-        fresh = [
-            u
-            for u in container.publisher.latest()
-            if u.policy in {HOUSE, SYNTHETIC_HOUSE} and u.asset in accepted and not u.stale
-        ]
+        fresh = [u for u in container.publisher.latest() if u.policy == HOUSE and u.asset in accepted and not u.stale]
         body = {"status": "ready" if fresh else "starting", "assets_with_fresh_price": len(fresh)}
         return JSONResponse(body, status_code=200 if fresh else 503)
 

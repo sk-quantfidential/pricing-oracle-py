@@ -67,8 +67,8 @@ async def _okx_tickers() -> AsyncIterator[OkxStreamingService]:
         yield OkxStreamingService(client)
 
 
-def main() -> None:
-    settings = Settings()
+def build(settings: Settings) -> Container:
+    """Wire the service from its settings. Nothing is connected until it runs."""
     clock, config = SystemClock(), load_market_config(settings.market_data_config_path)
     if settings.enable_synthetic:
         config = with_synthetic(config)
@@ -96,7 +96,7 @@ def main() -> None:
         TradFiService(YahooTradFiFeed(), store, clock, settings.tradfi_instruments) if settings.enable_yahoo else None
     )
     publisher = PricePublisher(config, clock)
-    container = Container(
+    return Container(
         config=config,
         registry=registry,
         publisher=publisher,
@@ -106,7 +106,11 @@ def main() -> None:
         quote_feeds=quote_feeds,
         refresh_every=timedelta(minutes=settings.refresh_minutes),
     )
-    app = create_app(container)
+
+
+def main() -> None:
+    settings = Settings()
+    app = create_app(build(settings))
 
     tls: dict[str, object] = {}
     if settings.tls_cert_path and settings.tls_key_path and settings.client_ca_path:
