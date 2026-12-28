@@ -25,8 +25,18 @@ Not in this PR: the bar in progress, 4h and 1w bars, bar-change events, the synt
 Ruff, mypy strict and pytest pass. The service was also started where every venue is blocked: it kept running, served
 the catalogue and reported history as `LOADING`.
 
-**Not tested against live venues.** The build environment cannot reach them. To confirm there: the eight watch
-instruments, first-load time, and how often thinly traded assets turn stale (Coinbase sends a ticker only on a trade).
+Run against live Coinbase on 2026-12-28, with the other venues switched off:
+
+- All 11 instruments are usable, and each sent live prices during an 80 second stream.
+- BTC, ETH and SOL had all daily (from 2020) and hourly (from 2023) history within about a minute. The watch assets
+  followed over the next two minutes. The database was about 100 MB with STRK's hourly bars still loading.
+- After a restart, history was served at once and loading carried on from where it had stopped.
+- Hours with no trade are kept as gaps. BTC has 10 since 2023.
+
+Not tested live: Deribit and OKX, and the refresh at the top of the hour (covered by tests with a fake clock).
+
+Known limit: Coinbase sends a price only when a trade happens, so COMP turns stale after a quiet minute. It is a watch
+asset, so no loan is affected. Freshness is set per policy today; a per-asset window needs a spec change.
 
 ## Risk / rollback
 
