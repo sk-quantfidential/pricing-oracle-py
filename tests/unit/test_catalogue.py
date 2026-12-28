@@ -32,6 +32,16 @@ class TestShippedFile:
             entry = asset.instrument(Source.COINBASE)
             assert entry is not None and entry.instrument == f"{asset.symbol}-USD"
 
+    def test_xrp_was_closed_at_coinbase_when_it_returned_two_false_hours(self) -> None:
+        xrp = load_market_config().asset("XRP")
+        assert xrp is not None
+        coinbase = xrp.instrument(Source.COINBASE)
+        assert coinbase is not None
+        assert coinbase.was_closed(datetime(2023, 7, 1, tzinfo=UTC)) and coinbase.was_closed(
+            datetime(2023, 7, 10, tzinfo=UTC)
+        )
+        assert not coinbase.was_closed(datetime(2023, 7, 13, tzinfo=UTC))
+
     def test_act_acp_01_an_asset_is_added_by_configuration_alone(self, tmp_path: Path) -> None:
         data = load_market_config().model_dump(mode="json")
         new = {**next(a for a in data["assets"] if a["symbol"] == "XRP"), "symbol": "CBETH", "name": "cbETH"}

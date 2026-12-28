@@ -1,5 +1,5 @@
 {
-  "config_version": "2026-12-28.2",
+  "config_version": "2026-12-28.3",
   "assets": [
     {"symbol": "BTC", "name": "Bitcoin", "collateral_status": "ACCEPTED", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
@@ -18,7 +18,8 @@
        {"provider": "okx", "instrument": "SOL-USDT", "quote": "USDT", "live": true, "history": true}]},
     {"symbol": "XRP", "name": "XRP", "collateral_status": "MONITOR_ONLY", "price_decimals": 4, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
-       {"provider": "coinbase", "instrument": "XRP-USD", "quote": "USD", "live": true, "history": true}]},
+       {"provider": "coinbase", "instrument": "XRP-USD", "quote": "USD", "live": true, "history": true,
+        "closed": [{"start": "2021-01-20T00:00:00Z", "end": "2023-07-13T00:00:00Z"}]}]},
     {"symbol": "COMP", "name": "Compound", "collateral_status": "MONITOR_ONLY", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
        {"provider": "coinbase", "instrument": "COMP-USD", "quote": "USD", "live": true, "history": true}]},

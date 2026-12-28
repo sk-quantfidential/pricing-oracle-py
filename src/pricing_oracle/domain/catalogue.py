@@ -35,12 +35,29 @@ class Quoting(StrEnum):
     INDEX = "INDEX"
 
 
+class ClosedPeriod(_Frozen):
+    """When a provider's market did not trade. A bar it returns for this time is not a price."""
+
+    start: AwareDatetime
+    end: AwareDatetime
+
+    @model_validator(mode="after")
+    def _ordered(self) -> ClosedPeriod:
+        if self.start >= self.end:
+            raise ValueError("A closed period must start before it ends")
+        return self
+
+
 class ProviderInstrument(_Frozen):
     provider: Source
     instrument: str = Field(min_length=1)
     quote: Quoting
     live: bool
     history: bool
+    closed: tuple[ClosedPeriod, ...] = ()
+
+    def was_closed(self, moment: datetime) -> bool:
+        return any(period.start <= moment < period.end for period in self.closed)
 
 
 class CatalogueAsset(_Frozen):
