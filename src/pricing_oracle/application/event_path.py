@@ -12,8 +12,8 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 
+from ..domain.candles import BarChanged
 from ..domain.catalogue import MarketConfig, PricePolicy
 from ..domain.prices import Asset, PriceUpdated, Quote, Selection, Source, select_price
 from .ports import Clock, QuoteFeed
@@ -21,6 +21,8 @@ from .ports import Clock, QuoteFeed
 log = logging.getLogger(__name__)
 
 SUBSCRIBER_BUFFER = 256
+
+type StreamEvent = PriceUpdated | BarChanged
 
 
 @dataclass
@@ -37,7 +39,7 @@ class PricePublisher:
     stream_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     _latest_quotes: dict[Asset, dict[Source, Quote]] = field(default_factory=dict)
     _published: dict[tuple[str, Asset], PriceUpdated] = field(default_factory=dict)
-    _subscribers: set[asyncio.Queue[PriceUpdated]] = field(default_factory=set)
+    _subscribers: set[asyncio.Queue[StreamEvent]] = field(default_factory=set)
     counters: dict[Source, FeedCounters] = field(default_factory=dict)
 
     def receive(self, quote: Quote) -> bool:
@@ -68,15 +70,23 @@ class PricePublisher:
                     now,
                     window=policy.window,
                     divergence=policy.divergence,
+                    display_window=policy.display_window(asset),
                 )
                 if selection is None or not self._changed(policy, asset, selection):
                     continue
                 update = self._update(policy, asset, selection)
                 self._published[policy.policy_id, asset] = update
                 published.append(update)
-                for queue in list(self._subscribers):
-                    _offer(queue, update)
+                self._send(update)
         return published
+
+    def bar_changed(self, change: BarChanged) -> None:
+        """Contract E4, on the same stream as the prices."""
+        self._send(change)
+
+    def _send(self, event: StreamEvent) -> None:
+        for queue in list(self._subscribers):
+            _offer(queue, event)
 
     def _policies(self) -> list[PricePolicy]:
         now = self.clock.now()
@@ -132,15 +142,15 @@ class PricePublisher:
     def latest(self) -> list[PriceUpdated]:
         """The last events, with age judged now: an old price is stale even if nothing has been published since."""
         now = self.clock.now()
-        windows = {p.policy_id: p.window for p in self._policies()}
+        policies = {p.policy_id: p for p in self._policies()}
         return [
-            replace(u, stale=u.stale or now - u.event_time > windows.get(u.policy, timedelta()))
+            replace(u, stale=u.stale or now - u.event_time > policies[u.policy].display_window(u.asset))
             for u in self._published.values()
         ]
 
-    async def subscribe(self) -> AsyncIterator[PriceUpdated]:
-        """The latest event per asset and policy first, then live events. A slow subscriber loses the oldest."""
-        queue: asyncio.Queue[PriceUpdated] = asyncio.Queue(maxsize=SUBSCRIBER_BUFFER)
+    async def subscribe(self) -> AsyncIterator[StreamEvent]:
+        """The latest price per asset and policy first, then live events. A slow subscriber loses the oldest."""
+        queue: asyncio.Queue[StreamEvent] = asyncio.Queue(maxsize=SUBSCRIBER_BUFFER)
         for update in self.latest():
             _offer(queue, update)
         self._subscribers.add(queue)
@@ -180,7 +190,7 @@ class PricePublisher:
             delay = min(delay * 2, 30.0)
 
 
-def _offer(queue: asyncio.Queue[PriceUpdated], update: PriceUpdated) -> None:
+def _offer(queue: asyncio.Queue[StreamEvent], update: StreamEvent) -> None:
     if queue.full():
         with contextlib.suppress(asyncio.QueueEmpty):
             queue.get_nowait()

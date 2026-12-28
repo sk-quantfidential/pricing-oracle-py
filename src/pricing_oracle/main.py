@@ -26,6 +26,7 @@ from .adapters.deribit import DeribitIndexChecker, DeribitIndexQuoteFeed
 from .adapters.market_config import load_market_config
 from .adapters.okx import OkxCandleFeed, OkxInstrumentChecker, OkxQuoteFeed
 from .adapters.sqlite_store import SqliteCandleStore
+from .adapters.synthetic import SyntheticCandleFeed, SyntheticQuoteFeed, with_synthetic
 from .adapters.yahoo import YahooTradFiFeed
 from .application.event_path import PricePublisher
 from .application.historic_path import HistoricService
@@ -69,6 +70,8 @@ async def _okx_tickers() -> AsyncIterator[OkxStreamingService]:
 def main() -> None:
     settings = Settings()
     clock, config = SystemClock(), load_market_config(settings.market_data_config_path)
+    if settings.enable_synthetic:
+        config = with_synthetic(config)
     registry = InstrumentRegistry(config)
     candle_feeds: dict[Source, CandleFeed] = {}
     quote_feeds: list[QuoteFeed] = []
@@ -85,15 +88,19 @@ def main() -> None:
         registry.checkers[Source.OKX] = OkxInstrumentChecker(_okx_instruments, InstType.SPOT)
         candle_feeds[Source.OKX] = OkxCandleFeed(_okx_candles, bar_type=Bar)
         quote_feeds.append(OkxQuoteFeed(_okx_tickers, partial(registry.live, Source.OKX)))
+    if settings.enable_synthetic:
+        candle_feeds[Source.SYNTHETIC] = SyntheticCandleFeed()
+        quote_feeds.append(SyntheticQuoteFeed(partial(registry.live, Source.SYNTHETIC), clock))
     store = SqliteCandleStore(settings.candle_db_path)
     tradfi = (
         TradFiService(YahooTradFiFeed(), store, clock, settings.tradfi_instruments) if settings.enable_yahoo else None
     )
+    publisher = PricePublisher(config, clock)
     container = Container(
         config=config,
         registry=registry,
-        publisher=PricePublisher(config, clock),
-        historic=HistoricService(config, registry, candle_feeds, store, clock),
+        publisher=publisher,
+        historic=HistoricService(config, registry, candle_feeds, store, clock, on_change=publisher.bar_changed),
         clock=clock,
         tradfi=tradfi,
         quote_feeds=quote_feeds,

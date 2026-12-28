@@ -107,6 +107,7 @@ class FakeCandleFeed:
     bars: dict[datetime, Candle] = field(default_factory=dict)
     fail: bool = False
     calls: int = 0
+    formed: int = 0
     asked: list[tuple[datetime, datetime]] = field(default_factory=list)
     instruments: list[str] = field(default_factory=list)
 
@@ -126,6 +127,12 @@ class FakeCandleFeed:
             candles=[replace(self.bars[s], asset=key.asset, interval=interval) for s in starts if s in self.bars],
             missing=[s for s in starts if s not in self.bars],
         )
+
+    async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
+        self.formed += 1
+        if self.fail:
+            raise ConnectionError("down")
+        return bar(key.interval.floor(now), self.source, "123", asset=key.asset)
 
 
 @pytest.fixture

@@ -1,5 +1,5 @@
 {
-  "config_version": "2026-12-28.1",
+  "config_version": "2026-12-28.2",
   "assets": [
     {"symbol": "BTC", "name": "Bitcoin", "collateral_status": "ACCEPTED", "price_decimals": 2, "default_watch": true, "active": true, "history_start_1h": "2023-01-01", "history_start_1d": "2020-01-01",
      "instruments": [
@@ -43,6 +43,33 @@
   ],
   "policies": [
     {"policy_id": "house", "version": 1, "effective_from": "2020-01-01T00:00:00Z", "freshness_seconds": 60, "valuation_tolerance_seconds": 300, "divergence_pct": "1",
+     "live_providers": {
+       "BTC": ["deribit", "okx", "coinbase"],
+       "ETH": ["deribit", "okx", "coinbase"],
+       "SOL": ["deribit", "okx", "coinbase"],
+       "XRP": ["coinbase"],
+       "COMP": ["coinbase"],
+       "ZEC": ["coinbase"],
+       "TAO": ["coinbase"],
+       "HYPE": ["coinbase"],
+       "VVV": ["coinbase"],
+       "STRK": ["coinbase"],
+       "ADA": ["coinbase"]},
+     "history_providers": {
+       "BTC": ["coinbase", "deribit", "okx"],
+       "ETH": ["coinbase", "deribit", "okx"],
+       "SOL": ["coinbase", "deribit", "okx"],
+       "XRP": ["coinbase"],
+       "COMP": ["coinbase"],
+       "ZEC": ["coinbase"],
+       "TAO": ["coinbase"],
+       "HYPE": ["coinbase"],
+       "VVV": ["coinbase"],
+       "STRK": ["coinbase"],
+       "ADA": ["coinbase"]}},
+    {"policy_id": "house", "version": 2, "effective_from": "2026-12-29T00:00:00Z", "freshness_seconds": 60,
+     "freshness_seconds_by_asset": {"COMP": 1800, "TAO": 300, "STRK": 300, "VVV": 300},
+     "valuation_tolerance_seconds": 300, "divergence_pct": "1",
      "live_providers": {
        "BTC": ["deribit", "okx", "coinbase"],
        "ETH": ["deribit", "okx", "coinbase"],

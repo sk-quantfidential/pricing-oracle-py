@@ -63,16 +63,7 @@ class OkxCandleFeed:
 
     async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
         interval = key.interval
-        if self._service is None:
-            self._stack = AsyncExitStack()
-            self._service = await self._stack.enter_async_context(self._connect())
-        try:
-            raw = await self._service.get_candles(
-                key.instrument, self._bar(BARS[interval]), start_date=start, end_date=end
-            )
-        except Exception:
-            await self.close()
-            raise
+        raw = await self._read(key, start, end)
         found: dict[datetime, Candle] = {}
         for c in raw:
             stamp = _utc(c.timestamp)
@@ -83,6 +74,23 @@ class OkxCandleFeed:
                 found[stamp] = candle
         expected = [s for s in interval.starts(start, end) if s + interval.delta <= now]
         return FetchResult([found[k] for k in sorted(found)], [s for s in expected if s not in found])
+
+    async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
+        start = key.interval.floor(now)
+        raw = await self._read(key, start, start + key.interval.delta)
+        return next((to_candle(key, start, c) for c in raw if _utc(c.timestamp) == start), None)
+
+    async def _read(self, key: SeriesKey, start: datetime, end: datetime) -> list[Any]:
+        if self._service is None:
+            self._stack = AsyncExitStack()
+            self._service = await self._stack.enter_async_context(self._connect())
+        try:
+            return await self._service.get_candles(
+                key.instrument, self._bar(BARS[key.interval]), start_date=start, end_date=end
+            )
+        except Exception:
+            await self.close()
+            raise
 
 
 class OkxInstruments(Protocol):

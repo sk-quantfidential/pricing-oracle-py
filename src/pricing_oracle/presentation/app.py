@@ -26,8 +26,8 @@ from ..application.instruments import InstrumentRegistry
 from ..application.ports import Clock, QuoteFeed
 from ..application.schedule import HistorySchedule
 from ..application.tradfi_path import TradFiSeries, TradFiService, UnknownInstrument
-from ..domain.candles import Candle, Interval
-from ..domain.catalogue import HOUSE, CollateralStatus, MarketConfig
+from ..domain.candles import BarChanged, Candle, Interval
+from ..domain.catalogue import HOUSE, SYNTHETIC_HOUSE, CollateralStatus, MarketConfig
 from ..domain.prices import PriceUpdated, Source
 from ..domain.tradfi import TradFiCandle
 
@@ -93,7 +93,10 @@ def series_json(series: Series) -> dict[str, Any]:
         "policy": series.policy,
         "policy_versions": series.policy_versions,
         "provider": None if series.provider is None else series.provider.value,
-        "candles": [candle_json(c) for c in series.candles],
+        "candles": [
+            *(candle_json(c) for c in series.candles),
+            *([] if series.forming is None else [{**candle_json(series.forming), "version": 0, "is_closed": False}]),
+        ],
         "latest_event_time": _ts(series.latest_event_time),
         "stale": series.stale,
         "history_status": series.history_status.value,
@@ -145,6 +148,22 @@ def update_json(update: PriceUpdated) -> dict[str, Any]:
         "last_trade_price": _dec(update.last_trade_price),
         "last_trade_time": _ts(update.last_trade_time),
     }
+
+
+def bar_changed_json(change: BarChanged) -> dict[str, Any]:
+    return {
+        "asset": change.asset,
+        "policy": change.policy,
+        "interval": change.interval.value,
+        "period_start": _ts(change.period_start),
+        "version": change.version,
+        "period_end": _ts(change.period_end),
+        "reason": change.reason.value,
+    }
+
+
+def _frame(event: str, data: dict[str, Any]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
 
 
 def catalogue_json(config: MarketConfig, registry: InstrumentRegistry) -> dict[str, Any]:
@@ -332,8 +351,8 @@ def create_app(container: Container) -> FastAPI:
                 provider = Source(params["provider"])
             except ValueError:
                 violations.append(("provider", "Not a provider"))
-        if params.get("include_forming", "false") != "false":
-            violations.append(("include_forming", "The bar in progress is not served yet"))
+        if params.get("include_forming", "false") not in {"true", "false"}:
+            violations.append(("include_forming", "true or false"))
         moments = _moments(params, ("from", "to", "known_at"), violations)
         if violations or interval is None:
             raise OracleError(
@@ -348,6 +367,7 @@ def create_app(container: Container) -> FastAPI:
                 policy=policy,
                 provider=provider,
                 known_at=moments.get("known_at"),
+                include_forming=params.get("include_forming") == "true",
             )
         except SeriesNotOffered as exc:
             raise OracleError(422, "SERIES_NOT_OFFERED", str(exc), psas_op=PSAS_SERIES) from exc
@@ -408,9 +428,13 @@ def create_app(container: Container) -> FastAPI:
     @app.get("/v1/price-updates")
     async def price_updates() -> StreamingResponse:
         async def frames() -> AsyncIterator[bytes]:
-            async for update in container.publisher.subscribe():
-                data = json.dumps(update_json(update), separators=(",", ":"))
-                yield f"event: price\ndata: {data}\n\n".encode()
+            # The configuration changes only with a restart, so a subscriber hears of it when it connects again.
+            yield _frame("config", {"config_version": container.config.config_version})
+            async for event in container.publisher.subscribe():
+                if isinstance(event, BarChanged):
+                    yield _frame("bar", bar_changed_json(event))
+                else:
+                    yield _frame("price", update_json(event))
 
         return StreamingResponse(frames(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
@@ -435,7 +459,11 @@ def create_app(container: Container) -> FastAPI:
     @app.get("/ready")
     async def ready() -> JSONResponse:
         accepted = {a.symbol for a in container.config.assets if a.collateral_status is CollateralStatus.ACCEPTED}
-        fresh = [u for u in container.publisher.latest() if u.policy == HOUSE and u.asset in accepted and not u.stale]
+        fresh = [
+            u
+            for u in container.publisher.latest()
+            if u.policy in {HOUSE, SYNTHETIC_HOUSE} and u.asset in accepted and not u.stale
+        ]
         body = {"status": "ready" if fresh else "starting", "assets_with_fresh_price": len(fresh)}
         return JSONResponse(body, status_code=200 if fresh else 503)
 

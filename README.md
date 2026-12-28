@@ -4,16 +4,16 @@ The Pricing Oracle: the one place prices enter the crypto credit system. It read
 market-data gateways, selects a price per asset by the source hierarchy, flags stale and divergent prices, keeps an
 append-only candle history with missing-bar repair, and serves both delivery paths.
 
-Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.2.0 and
-`specs/contracts/market-data/market_data_delivery_paths.md` v0.3.0, and
-`specs/contracts/market-data/asset_catalogue_and_price_policies.md` v0.1.0.
+Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.3.0 and
+`specs/contracts/market-data/market_data_delivery_paths.md` v0.4.0, and
+`specs/contracts/market-data/asset_catalogue_and_price_policies.md` v0.2.0.
 
 ## Interfaces
 
 | Method and path | Contract | PSAS op |
 |-----------------|----------|---------|
-| `GET /v1/price-series?asset=&interval=&from=&to=&policy=&provider=&known_at=` | H1 GetPriceSeries | OP-0104 |
-| `GET /v1/price-updates` (server-sent events, `price`) | E1 PriceUpdated | OP-0103 |
+| `GET /v1/price-series?asset=&interval=&from=&to=&policy=&provider=&known_at=&include_forming=` | H1 GetPriceSeries | OP-0104 |
+| `GET /v1/price-updates` (server-sent events `config`, `price`, `bar`) | E1 PriceUpdated, E4 BarChanged | OP-0103 |
 | `GET /v1/asset-catalogue` | C1 | — |
 | `GET /v1/price-policies` | C2 | — |
 | `GET /health` | Liveness; `degraded` after a background job restarted, or when an offered history is empty | — |
@@ -22,8 +22,8 @@ Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.2.0 a
 Errors are `common.v1.ErrorResponse` bodies. Outside DEVELOPMENT the service listens only over mTLS and refuses
 callers without a certificate from the configured CA.
 
-Not built yet: the bar in progress, 4h and 1w bars, bar-change and `config` events, the synthetic provider, history
-import and correction, the metrics of service spec §7, and the version fields on H2 candles.
+Not built yet: 4h and 1w bars, history import and correction, the metrics of service spec §7, and the version fields on
+H2 candles.
 
 ## Assets and price policies
 
@@ -40,6 +40,12 @@ in the background, collateral first. Refreshes run 30 seconds after each `PO_REF
 is switched off keeps its stored bars and its rank. A gap with `version` 0 is shown but not stored, because a provider
 may still deliver that bar.
 
+## Synthetic prices
+
+`PO_ENABLE_SYNTHETIC=true` adds invented live prices and bars for every asset, under their own policy
+`synthetic-house`, for work without a network. The `house` policy never uses them. The service refuses to start with
+them outside DEVELOPMENT.
+
 ## Sources in this version
 
 - Coinbase: candles (historic primary) and ticker (event, third) through coinbase-client-gw.
@@ -55,7 +61,7 @@ Gateways are pinned to commits.
 ## Configuration
 
 `PO_ENVIRONMENT`, `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
-`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_ENABLE_YAHOO`,
+`PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_ENABLE_YAHOO`, `PO_ENABLE_SYNTHETIC`,
 `PO_TRADFI_INSTRUMENTS`, `PO_REFRESH_MINUTES`, `PO_MARKET_DATA_CONFIG_PATH`. No API keys: market data is public.
 
 ## Development

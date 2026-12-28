@@ -6,6 +6,7 @@ import asyncio
 from decimal import Decimal
 
 from pricing_oracle.application.event_path import PricePublisher
+from pricing_oracle.domain.catalogue import MarketConfig
 from pricing_oracle.domain.prices import Source
 
 from ..conftest import FakeClock, market, quote
@@ -162,3 +163,33 @@ def test_an_old_price_is_stale_even_if_ticking_has_stopped(clock: FakeClock) -> 
     assert [u.stale for u in pub.latest()] == [False]
     clock.advance(minutes=2)
     assert [u.stale for u in pub.latest()] == [True]
+
+
+class TestDisplayWindow:
+    """PP-08: a longer window delays the stale mark and changes nothing else."""
+
+    def config(self) -> MarketConfig:
+        data = market().model_dump(mode="json")
+        data["policies"][0]["live_providers"]["XRP"] = ["okx", "coinbase"]
+        xrp = next(a for a in data["assets"] if a["symbol"] == "XRP")
+        xrp["instruments"].append({**xrp["instruments"][0], "provider": "okx", "instrument": "XRP-okx"})
+        data["policies"][0]["freshness_seconds_by_asset"] = {"XRP": 1800}
+        return MarketConfig.model_validate(data)
+
+    def test_act_acp_08_stale_only_beyond_the_window(self, clock: FakeClock) -> None:
+        pub = PricePublisher(self.config(), clock)
+        pub.receive(quote(Source.COINBASE, "2", asset="XRP"))
+        pub.receive(quote(Source.COINBASE))
+        clock.advance(minutes=29)
+        assert {u.asset: u.stale for u in pub.tick()} == {"XRP": False, "BTC": True}
+        clock.advance(minutes=2)
+        assert {u.asset: u.stale for u in pub.latest()} == {"XRP": True, "BTC": True}
+        assert [(u.asset, u.stale) for u in pub.tick()] == [("XRP", True)]
+
+    def test_act_acp_08_an_old_price_never_hides_a_fresh_one(self, clock: FakeClock) -> None:
+        pub = PricePublisher(self.config(), clock)
+        pub.receive(quote(Source.OKX, "3", asset="XRP"))
+        clock.advance(minutes=2)
+        pub.receive(quote(Source.COINBASE, "2", asset="XRP", at=clock.now()))
+        [update] = pub.tick()
+        assert (update.source, update.stale, update.divergent) == (Source.COINBASE, False, False)

@@ -39,6 +39,10 @@ class CandleFeed(Protocol):
 
     async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult: ...
 
+    async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
+        """The provider's own unfinished bar, or None when it has none yet."""
+        ...
+
 
 class InstrumentChecker(Protocol):
     async def problem(self, instrument: str) -> str | None:
