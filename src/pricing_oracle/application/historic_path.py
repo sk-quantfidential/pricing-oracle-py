@@ -493,7 +493,7 @@ class HistoricService:
                 continue
             chosen = replace(views[rank].bars[period], backfilled=rank > 0, recorded_at=None)
             current = existing.get(period)
-            if _supersedes(chosen, current, order):
+            if _supersedes(chosen, current, order) or self._from_closed_market(current):
                 changed.append(replace(chosen, version=1 if current is None else current.version + 1))
         stored = await self.store.put_curated(policy, changed, self.clock.now()) if changed else 0
         return changed if stored else []
@@ -581,13 +581,25 @@ class HistoricService:
                 await self.curate(policy, key.asset, key.interval, old[0], old[1] + delta)
         self._recalculated.add(key)
 
+    def _from_closed_market(self, bar: Candle | None) -> bool:
+        """The provider returned it for a time when its market did not trade. Kept as received, never curated."""
+        if bar is None or bar.source is None or bar.corrected:
+            return False
+        entry = self.config.asset(bar.asset)
+        instrument = None if entry is None else entry.instrument(bar.source)
+        return instrument is not None and instrument.was_closed(bar.period_start)
+
     def _offered(self, asset: Asset, interval: Interval) -> list[SeriesKey]:
         return [key for provider in Source if (key := self.key(provider, asset, interval))]
 
     async def _view(self, key: SeriesKey, start: datetime, end: datetime) -> _ProviderView:
         state, first_date = await self._state(key), await self.store.first_date(key)
         return _ProviderView(
-            bars={c.period_start: c for c in await self.store.provider_bars(key, start, end)},
+            bars={
+                c.period_start: c
+                for c in await self.store.provider_bars(key, start, end)
+                if not self._from_closed_market(c)
+            },
             first_date=None if first_date is None else first_date.day,
             loaded_from=start if state is None else state.loaded_from,
             loaded_to=start if state is None else state.loaded_to,

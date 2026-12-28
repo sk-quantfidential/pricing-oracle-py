@@ -32,6 +32,14 @@ class TestShippedFile:
             entry = asset.instrument(Source.COINBASE)
             assert entry is not None and entry.instrument == f"{asset.symbol}-USD"
 
+    def test_xrp_history_has_a_second_provider_but_its_live_price_does_not(self) -> None:
+        config = load_market_config()
+        okx = config.asset("XRP").instrument(Source.OKX)  # type: ignore[union-attr]
+        assert okx is not None and (okx.instrument, okx.live, okx.history) == ("XRP-USDT", False, True)
+        for policy in config.policy_versions("house"):
+            assert policy.history_providers["XRP"] == (Source.COINBASE, Source.OKX)
+            assert policy.live_providers["XRP"] == (Source.COINBASE,)
+
     def test_act_acp_01_an_asset_is_added_by_configuration_alone(self, tmp_path: Path) -> None:
         data = load_market_config().model_dump(mode="json")
         new = {**next(a for a in data["assets"] if a["symbol"] == "XRP"), "symbol": "CBETH", "name": "cbETH"}

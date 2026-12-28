@@ -15,6 +15,7 @@ from pricing_oracle.application.ports import LoadState
 from pricing_oracle.domain import calculated
 from pricing_oracle.domain.calculated import ALGORITHM, SeriesRef, fill
 from pricing_oracle.domain.candles import BarChanged, Candle, GapReason, Interval, SeriesKey
+from pricing_oracle.domain.catalogue import ClosedPeriod, MarketConfig
 from pricing_oracle.domain.prices import Source
 
 from ..conftest import HOUR, START, T0, FakeCandleFeed, FakeClock, bar, market
@@ -203,3 +204,37 @@ async def test_calculated_candles_follow_a_late_bar_while_another_provider_catch
     coinbase.hold(T0 + HOUR, close="150")
     await svc.retry_missing(KEY)
     assert (await shown(svc))[6:] == ["100*", "150", "150*", "150*", "150*"]
+
+
+async def test_a_bar_from_a_closed_market_is_kept_but_never_a_price(store: SqliteCandleStore, clock: FakeClock) -> None:
+    closes = dict.fromkeys(ALL, "100") | {ALL[2]: "999"}
+    before = service(store, clock, feed(closes), feed(dict.fromkeys(ALL, "101"), Source.OKX))
+    await load(before)
+    assert (await shown(before))[2] == "999"
+    # The catalogue then says that Coinbase was closed in the third and fourth hour.
+    data = before.config.model_dump(mode="json")
+    [coinbase] = [
+        i for a in data["assets"] if a["symbol"] == "BTC" for i in a["instruments"] if i["provider"] == "coinbase"
+    ]
+    coinbase["closed"] = [{"start": ALL[2].isoformat(), "end": ALL[4].isoformat()}]
+    before.config = MarketConfig.model_validate(data)
+    assert await shown(before) == ["100", "100", "101", "101", "100", "100"]
+    assert (await shown(before, provider=Source.COINBASE))[2] == "999"
+
+
+async def test_without_another_provider_a_closed_market_is_calculated(
+    store: SqliteCandleStore, clock: FakeClock
+) -> None:
+    svc = service(store, clock, feed(dict.fromkeys(ALL, "100") | {ALL[2]: "999"}))
+    data = svc.config.model_dump(mode="json")
+    for asset in data["assets"]:
+        for instrument in asset["instruments"]:
+            instrument["closed"] = [{"start": ALL[2].isoformat(), "end": ALL[3].isoformat()}]
+    svc.config = MarketConfig.model_validate(data)
+    await load(svc)
+    assert await shown(svc) == ["100", "100", "100*", "100", "100", "100"]
+
+
+def test_a_closed_period_must_run_forward() -> None:
+    with pytest.raises(ValueError, match="start before"):
+        ClosedPeriod(start=T0, end=T0)
