@@ -38,7 +38,8 @@ Run against live Coinbase and OKX on 2026-12-28:
 - After a restart, history was served at once and loading carried on from where it had stopped.
 - Hours with no trade are kept as gaps. BTC has 10 on Coinbase since 2023.
 
-Not tested live: Deribit, which the development sandbox cannot reach.
+Not tested live: Deribit, and OKX's live price stream. The development sandbox cannot reach either. After deployment,
+check that `/health` lists no Deribit instrument as unusable and that an OKX price arrives.
 
 Known limits:
 
