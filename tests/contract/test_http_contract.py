@@ -85,6 +85,8 @@ class TestPriceSeries:
             "is_closed": True,
             "backfilled": True,
             "corrected": False,
+            "calculated": False,
+            "calculation": None,
             "incomplete": False,
             "is_gap": False,
             "gap_reason": None,
@@ -108,6 +110,7 @@ class TestPriceSeries:
             ({"provider": "kraken"}, "provider"),
             ({"known_at": "2026-12-14T05:00:00"}, "known_at"),
             ({"include_forming": "yes"}, "include_forming"),
+            ({"include_calculated": "1"}, "include_calculated"),
             ({"interval": "4h"}, "interval"),
             ({"from": "0001-01-01T00:00:00+14:00"}, "from"),
             ({"to": "9999-12-31T23:59:59-14:00"}, "to"),
@@ -128,6 +131,12 @@ class TestPriceSeries:
         body = client.get("/v1/price-series", params={**base, "provider": "coinbase"}).json()
         assert (body["policy"], body["policy_versions"], body["provider"]) == (None, [], "coinbase")
         assert [c["is_gap"] for c in body["candles"]] == [False, False, True, False]
+        params = {**base, "provider": "coinbase", "include_calculated": "true"}
+        body = client.get("/v1/price-series", params=params).json()
+        filled, before = body["candles"][2], body["candles"][1]
+        assert (filled["calculated"], filled["calculation"]) == (True, "flat-last-close-v1")
+        assert (filled["close"], filled["volume"], filled["source"]) == (before["close"], "0", None)
+        assert body["first_available"] is not None and not any(c["is_gap"] for c in body["candles"])
         response = client.get("/v1/price-series", params={**base, "provider": "okx"})
         assert (response.status_code, response.json()["error"]) == (422, "SERIES_NOT_OFFERED")
 

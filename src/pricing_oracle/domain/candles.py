@@ -79,6 +79,13 @@ class Candle:
     version: int = 1  # 0: a gap shown in an answer but not stored
     corrected: bool = False
     recorded_at: datetime | None = None
+    # Set only on a calculated candle (contract §3.5): its algorithm, and the start of the market bar it comes from.
+    calculation: str | None = None
+    based_on: datetime | None = None
+
+    @property
+    def calculated(self) -> bool:
+        return self.calculation is not None
 
     @property
     def period_end(self) -> datetime:
@@ -94,8 +101,8 @@ class Candle:
             if any(p is not None for p in prices) or self.backfilled:
                 raise ValueError("A gap has no prices and is not a backfill")
             return
-        if self.source is None or any(p is None or p <= 0 for p in prices):
-            raise ValueError("A candle needs a source and four positive prices")
+        if (self.source is None) != self.calculated or any(p is None or p <= 0 for p in prices):
+            raise ValueError("A candle needs four positive prices, and either a source or a calculation")
         o, h, low, c = (p for p in prices if p is not None)
         if not (low <= min(o, c) and h >= max(o, c)):
             raise ValueError("Candle high and low must bound open and close")
@@ -114,6 +121,8 @@ class Candle:
             self.volume,
             self.backfilled,
             self.gap_reason,
+            self.calculation,
+            self.based_on,
         ) == (
             other.source,
             other.open,
@@ -123,6 +132,8 @@ class Candle:
             other.volume,
             other.backfilled,
             other.gap_reason,
+            other.calculation,
+            other.based_on,
         )
 
 
@@ -145,8 +156,8 @@ class MissingBar:
 
 
 def latest_event_time(candles: list[Candle]) -> datetime | None:
-    """`period_end` of the last priced candle. Freshness runs from the close, not the start (contract §2)."""
+    """`period_end` of the last candle with a market price. Freshness runs from the close (contract §2)."""
     for candle in reversed(candles):
-        if not candle.is_gap:
+        if candle.source is not None:
             return candle.period_end
     return None

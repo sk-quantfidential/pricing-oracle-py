@@ -109,10 +109,17 @@ class FakeCandleFeed:
     fail: bool = False
     calls: int = 0
     formed: int = 0
+    first_asked: int = 0
     # While set, `forming` does not answer until the event is.
     hold_forming: asyncio.Event | None = None
     asked: list[tuple[datetime, datetime]] = field(default_factory=list)
     instruments: list[str] = field(default_factory=list)
+    intervals: list[Interval] = field(default_factory=list)
+
+    def reset(self) -> None:
+        self.calls = self.first_asked = 0
+        for kept in (self.asked, self.instruments, self.intervals):
+            kept.clear()
 
     def hold(self, *starts: datetime, close: str = "100") -> None:
         for start in starts:
@@ -123,6 +130,7 @@ class FakeCandleFeed:
         self.calls += 1
         self.asked.append((start, end))
         self.instruments.append(key.instrument)
+        self.intervals.append(interval)
         if self.fail:
             raise ConnectionError("down")
         starts = [s for s in interval.starts(start, end) if s + interval.delta <= now]
@@ -130,6 +138,12 @@ class FakeCandleFeed:
             candles=[replace(self.bars[s], asset=key.asset, interval=interval) for s in starts if s in self.bars],
             missing=[s for s in starts if s not in self.bars],
         )
+
+    async def first_date(self, key: SeriesKey, now: datetime) -> datetime | None:
+        self.first_asked += 1
+        if self.fail:
+            raise ConnectionError("down")
+        return min((Interval.DAY.floor(s) for s in self.bars), default=None)
 
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         self.formed += 1

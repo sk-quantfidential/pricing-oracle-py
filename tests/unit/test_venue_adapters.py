@@ -77,6 +77,20 @@ async def test_okx_daily_bars_use_utc_alignment() -> None:
     assert market.calls == [("SOL-USDT", "1Dutc")]
 
 
+async def test_okx_first_date_is_the_first_day_of_the_first_month() -> None:
+    listed = datetime(2020, 9, 17, tzinfo=UTC)
+
+    class Listed(FakeOkxMarket):
+        async def get_candles(self, inst_id: str, bar: Any, **dates: Any) -> list[Any]:
+            self.calls.append((inst_id, bar))
+            return [OkxBar(listed.replace(day=1))] if bar == "1Mutc" else [OkxBar(listed), OkxBar(listed + 24 * HOUR)]
+
+    market = Listed([])
+    assert await OkxCandleFeed(market.connect).first_date(BTC, T0) == listed
+    assert [bar for _, bar in market.calls] == ["1Mutc", "1Dutc"]
+    assert await OkxCandleFeed(FakeOkxMarket([]).connect).first_date(BTC, T0) is None
+
+
 async def test_okx_reads_aware_times_as_utc_and_refuses_naive_ones() -> None:
     tokyo = T0.astimezone(ZoneInfo("Asia/Tokyo"))  # 18:00 in Tokyo
     market = FakeOkxMarket([OkxBar(tokyo)])

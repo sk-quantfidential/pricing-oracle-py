@@ -9,7 +9,7 @@ import asyncio
 import math
 import zlib
 from collections.abc import AsyncIterator, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from ..application.ports import Clock, FetchResult
@@ -22,6 +22,7 @@ LEVELS = {"BTC": 50000, "ETH": 1600, "SOL": 60, "ZEC": 800, "TAO": 180, "HYPE": 
 # (period in hours, amplitude): slow swings, a daily cycle and movement within the minute.
 WAVES = ((2203.0, 0.25), (167.0, 0.06), (23.0, 0.02), (1.7, 0.004), (0.011, 0.0004))
 SAMPLES = 8
+FIRST_DATE = datetime(2015, 1, 1, tzinfo=UTC)
 
 
 def with_synthetic(config: MarketConfig) -> MarketConfig:
@@ -68,6 +69,9 @@ class SyntheticCandleFeed:
         delta = key.interval.delta
         starts = [s for s in key.interval.starts(start, end) if s + delta <= now]
         return FetchResult([_bar(key, s, s + delta) for s in starts], [])
+
+    async def first_date(self, key: SeriesKey, now: datetime) -> datetime | None:
+        return FIRST_DATE
 
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         start = key.interval.floor(now)

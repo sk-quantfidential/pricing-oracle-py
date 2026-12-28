@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from coinbase_client_gw import CoinbaseCandleClient, CoinbaseTickerStream, Granularity
 
@@ -14,6 +14,9 @@ from ..domain.prices import Asset, Quote, Source
 from .bars import to_candle
 
 GRANULARITY = {Interval.HOUR: Granularity.ONE_HOUR, Interval.DAY: Granularity.ONE_DAY}
+# Coinbase does not say when a market opened. It has no bars before this day, and one request covers 300 days.
+OPENED = datetime(2015, 1, 1, tzinfo=UTC)
+DAYS_PER_REQUEST = timedelta(days=300)
 
 
 class CoinbaseCandleFeed:
@@ -48,6 +51,18 @@ class CoinbaseCandleFeed:
         return FetchResult(
             candles=[c for c in converted.values() if c is not None], missing=sorted([*series.missing, *bad])
         )
+
+    async def first_date(self, key: SeriesKey, now: datetime) -> datetime | None:
+        """Read forwards from the exchange's own start: gaps of years would mislead a shorter search."""
+        client = await self._ready()
+        start = OPENED
+        while start < now:
+            end = min(start + DAYS_PER_REQUEST, now)
+            series = await client.get_candles(key.instrument, Granularity.ONE_DAY, start, end, now=now)
+            if series.candles:
+                return min(c.start for c in series.candles)
+            start = end
+        return None
 
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         start = key.interval.floor(now)

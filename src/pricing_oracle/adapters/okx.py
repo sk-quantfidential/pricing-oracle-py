@@ -12,7 +12,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from ..application.ports import FetchResult
@@ -24,6 +24,8 @@ log = logging.getLogger(__name__)
 
 OKX_UNKNOWN_INSTRUMENT = "51001"
 BARS = {Interval.HOUR: "1H", Interval.DAY: "1Dutc"}
+MONTH = "1Mutc"
+OPENED = datetime(2017, 1, 1, tzinfo=UTC)
 
 
 def _utc(stamp: datetime) -> datetime:
@@ -65,7 +67,7 @@ class OkxCandleFeed:
 
     async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult:
         interval = key.interval
-        raw = await self._read(key, start, end)
+        raw = await self._read(key, BARS[interval], start, end)
         found: dict[datetime, Candle] = {}
         for c in raw:
             stamp = _utc(c.timestamp)
@@ -77,20 +79,27 @@ class OkxCandleFeed:
         expected = [s for s in interval.starts(start, end) if s + interval.delta <= now]
         return FetchResult([found[k] for k in sorted(found)], [s for s in expected if s not in found])
 
+    async def first_date(self, key: SeriesKey, now: datetime) -> datetime | None:
+        """The first monthly bar gives the month, and the daily bars of that month give the day."""
+        months = [_utc(c.timestamp) for c in await self._read(key, MONTH, OPENED, now)]
+        if not months:
+            return None
+        month = min(months)
+        days = [_utc(c.timestamp) for c in await self._read(key, BARS[Interval.DAY], month, month + timedelta(days=31))]
+        return min(days, default=month)
+
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         start = key.interval.floor(now)
-        raw = await self._read(key, start, start + key.interval.delta)
+        raw = await self._read(key, BARS[key.interval], start, start + key.interval.delta)
         return next((to_candle(key, start, c) for c in raw if _utc(c.timestamp) == start), None)
 
-    async def _read(self, key: SeriesKey, start: datetime, end: datetime) -> list[Any]:
+    async def _read(self, key: SeriesKey, bar: str, start: datetime, end: datetime) -> list[Any]:
         async with self._turn:
             if self._service is None:
                 self._stack = AsyncExitStack()
                 self._service = await self._stack.enter_async_context(self._connect())
             try:
-                return await self._service.get_candles(
-                    key.instrument, self._bar(BARS[key.interval]), start_date=start, end_date=end
-                )
+                return await self._service.get_candles(key.instrument, self._bar(bar), start_date=start, end_date=end)
             except Exception:
                 await self.close()
                 raise
