@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 
+from ..domain.calculated import ALGORITHM, SeriesRef, fill, overlay
 from ..domain.candles import (
     MAX_CANDLES_PER_CALL,
     BarChanged,
@@ -26,7 +27,7 @@ from ..domain.candles import (
 from ..domain.catalogue import HOUSE, MarketConfig
 from ..domain.prices import Asset, Source
 from .instruments import InstrumentRegistry
-from .ports import CandleFeed, CandleStore, Clock, FirstDate, LoadState
+from .ports import Around, CandleFeed, CandleStore, Clock, FirstDate, LoadState
 
 log = logging.getLogger(__name__)
 
@@ -107,7 +108,9 @@ class HistoricService:
     _older_wanted: dict[Source, asyncio.Event] = field(default_factory=dict)
     _empty: dict[SeriesKey, datetime] = field(default_factory=dict)
     _resumed: set[SeriesKey] = field(default_factory=set)
-    _curating: dict[tuple[str, Asset, Interval], asyncio.Lock] = field(default_factory=dict)
+    # Series whose calculated candles are known to be from the current algorithm.
+    _recalculated: set[SeriesKey] = field(default_factory=set)
+    _curating: dict[SeriesRef, asyncio.Lock] = field(default_factory=dict)
 
     # Which series exist.
 
@@ -317,7 +320,9 @@ class HistoricService:
         settled = sorted(arrived | {b.period_start for b in bars if now - b.first_seen >= self.retry_window})
         if settled:
             await self.store.resolve_missing(key, settled)
-            await self._curate_everywhere(key, settled[0], settled[-1] + key.interval.delta)
+        if bars:
+            # Those that did not come are filled from the next provider or calculated, once they are late.
+            await self._curate_everywhere(key, bars[0].period_start, bars[-1].period_start + key.interval.delta)
         return len(arrived)
 
     async def old_gaps(self, key: SeriesKey) -> list[tuple[datetime, datetime]] | None:
@@ -333,7 +338,7 @@ class HistoricService:
         return _runs([p for p in key.interval.starts(first, end) if p not in have], key.interval)
 
     async def check_gap(self, key: SeriesKey, start: datetime, end: datetime) -> None:
-        """Ask for old missing bars again. A bar found replaces its gap in every policy."""
+        """Ask for old missing bars again. A bar found replaces the calculated one in every policy."""
         candles, _ = await self._fetch(key, start, end, self.clock.now())
         have = {c.period_start for c in await self.store.provider_bars(key, start, end)}
         await self.store.put_provider(key, [c for c in candles if c.period_start not in have], self.clock.now())
@@ -349,6 +354,8 @@ class HistoricService:
     async def _curate_everywhere(
         self, key: SeriesKey, start: datetime, end: datetime, *, announce: bool = True
     ) -> None:
+        if start < end:
+            await self._fill_provider(key, start, end, changed=True)
         for policy in self.config.policy_ids:
             if start < end:
                 changed = await self.curate(policy, key.asset, key.interval, start, end, announce=announce)
@@ -381,17 +388,26 @@ class HistoricService:
         urgent: bool = False,
         announce: bool = True,
     ) -> list[Candle]:
-        """Choose each period's bar by the policy's order (§3.1 steps 3 to 5). Returns the new versions stored.
+        """Choose each period's bar by the policy's order (§3.1 steps 3 to 5), and calculate those no provider has.
+        Returns the new versions stored.
 
-        While the first provider may still deliver a bar, its place is left open unless `urgent` (a query needs it).
-        A better-ranked bar that arrives later supersedes a backfill. A gap is stored only when every provider has
-        been asked, and never replaces a price. A provider that is switched off keeps its rank and its stored bars.
+        A place is left open while the first provider has yet to be asked for it, unless `urgent` (a query needs it), or
+        while the bar is only just late. A better-ranked bar that arrives later supersedes a backfill. A provider that
+        is switched off keeps its rank and its stored bars.
         """
-        async with self._curating.setdefault((policy, asset, interval), asyncio.Lock()):
-            changed = await self._curate(policy, asset, interval, start, end, urgent)
+        ref = SeriesRef(policy, asset, interval)
+        async with self._curating.setdefault(ref, asyncio.Lock()):
+            market = await self._curate(policy, asset, interval, start, end, urgent)
+            around = await self.store.curated_around(policy, asset, interval, start, end)
+            changed = sorted(
+                [*market, *await self._fill(ref, around, start, end, await self._answered_to(ref), bool(market))],
+                key=lambda c: c.period_start,
+            )
         if changed and announce and self.on_change is not None:
             first, last = changed[0], changed[-1]
-            just_closed = last.version == 1 and self.clock.now() - last.period_end < interval.delta
+            just_closed = (
+                not last.calculated and last.version == 1 and self.clock.now() - last.period_end < interval.delta
+            )
             reason = ChangeReason.CLOSED if just_closed else ChangeReason.REPAIRED
             self.on_change(
                 BarChanged(asset, policy, interval, first.period_start, first.version, last.period_end, reason)
@@ -416,25 +432,79 @@ class HistoricService:
         for period in periods:
             order = [key.provider for key in self._order(policy, asset, interval, period)]
             views = [providers[p] for p in order]
-            # Before the first bar of any provider the policy names, it had no price to miss.
-            if not any(v.first is not None and v.first <= period for v in views):
-                continue
             rank = next((i for i, v in enumerate(views) if period in v.bars), None)
+            if rank is None:
+                continue
             primary = views[0]
             just_closed = period + interval.delta + self.grace > now
-            if rank != 0 and primary.may_still_deliver(period) and (just_closed or not urgent):
+            wait = just_closed or (primary.not_asked(period) and not urgent)
+            if rank > 0 and wait and primary.may_still_deliver(period):
                 continue
-            if rank is None:
-                if just_closed or any(v.not_asked(period) for v in views if v.usable):
-                    continue
-                chosen = Candle.gap(asset, interval, period, GapReason.NO_SOURCE)
-            else:
-                chosen = replace(views[rank].bars[period], backfilled=rank > 0, recorded_at=None)
+            chosen = replace(views[rank].bars[period], backfilled=rank > 0, recorded_at=None)
             current = existing.get(period)
             if _supersedes(chosen, current, order):
                 changed.append(replace(chosen, version=1 if current is None else current.version + 1))
         stored = await self.store.put_curated(policy, changed, self.clock.now()) if changed else 0
         return changed if stored else []
+
+    # Calculated candles (contract §3.5).
+
+    async def _fill(
+        self,
+        ref: SeriesRef,
+        around: Around,
+        start: datetime,
+        end: datetime,
+        answered_to: datetime | None,
+        changed: bool,
+    ) -> list[Candle]:
+        """Calculate what [start, end) lacks; when its market bars `changed`, also the holes on either side of it.
+
+        After the last market bar only periods before `answered_to` are calculated: the rest may still be on their way.
+        """
+        low = around.before or start
+        settled = ref.interval.floor(self.clock.now() - self.grace)
+        limit = around.after or (low if answered_to is None else min(answered_to, settled))
+        market = await self._market_bars(ref, low, max(limit, end))
+        found = [c for c in fill(ref, market, limit) if changed or start <= c.period_start < end]
+        return await self.store.put_calculated(ref, found, self.clock.now())
+
+    async def _market_bars(self, ref: SeriesRef, start: datetime, end: datetime) -> list[Candle]:
+        if ref.name in self.config.policy_ids:
+            bars = await self.store.curated_bars(ref.name, ref.asset, ref.interval, start, end)
+            return [c for c in bars if not c.is_gap]
+        key = next(k for k in self._offered(ref.asset, ref.interval) if _ref(k) == ref)
+        return await self.store.provider_bars(key, start, end)
+
+    async def _answered_to(self, ref: SeriesRef) -> datetime | None:
+        """How far every provider the policy can use has answered."""
+        reached: list[datetime] = []
+        for key in self._order(ref.name, ref.asset, ref.interval, self.clock.now()):
+            if self.usable(key):
+                state = await self._state(key)
+                if state is None:
+                    return None
+                reached.append(state.loaded_to)
+        return min(reached, default=None)
+
+    async def _fill_provider(self, key: SeriesKey, start: datetime, end: datetime, *, changed: bool = False) -> None:
+        ref = _ref(key)
+        async with self._curating.setdefault(ref, asyncio.Lock()):
+            state, around = await self._state(key), await self.store.provider_around(key, start, end)
+            await self._fill(ref, around, start, end, None if state is None else state.loaded_to, changed)
+
+    async def recalculate(self, key: SeriesKey) -> None:
+        """Calculate again what an older algorithm made, once in each process (CC-05)."""
+        if key in self._recalculated:
+            return
+        delta = key.interval.delta
+        if old := await self.store.outdated_calculations(_ref(key), ALGORITHM):
+            await self._fill_provider(key, old[0], old[1] + delta)
+        for policy in self.config.policy_ids:
+            ref = SeriesRef(policy, key.asset, key.interval)
+            if old := await self.store.outdated_calculations(ref, ALGORITHM):
+                await self.curate(policy, key.asset, key.interval, old[0], old[1] + delta)
+        self._recalculated.add(key)
 
     def _offered(self, asset: Asset, interval: Interval) -> list[SeriesKey]:
         return [key for provider in Source if (key := self.key(provider, asset, interval))]
@@ -443,7 +513,6 @@ class HistoricService:
         state, first_date = await self._state(key), await self.store.first_date(key)
         return _ProviderView(
             bars={c.period_start: c for c in await self.store.provider_bars(key, start, end)},
-            first=await self.store.first_provider_bar(key),
             first_date=None if first_date is None else first_date.day,
             loaded_from=start if state is None else state.loaded_from,
             loaded_to=start if state is None else state.loaded_to,
@@ -464,6 +533,7 @@ class HistoricService:
         provider: Source | None = None,
         known_at: datetime | None = None,
         include_forming: bool = False,
+        include_calculated: bool = False,
     ) -> Series:
         now = self.clock.now()
         end = end or now
@@ -479,7 +549,13 @@ class HistoricService:
             loading = self.usable(key) and not await self.loaded(key)
             if known_at is None and await self._ask_older(key, start):
                 loading = True
-            candles = await self._provider_series(key, start, end, known_at)
+            ref = _ref(key)
+            if known_at is None:
+                await self._fill_provider(key, start, end)
+            market = await self.store.provider_bars(key, start, end, known_at)
+            around = await self.store.provider_around(key, start, end)
+            state = await self._state(key)
+            shown_to = start if state is None else state.loaded_to
             versions: list[int] = []
         else:
             order = self._order(policy, asset, interval, now)
@@ -493,12 +569,16 @@ class HistoricService:
                 loading = loading or (leading is not None and leading.provider in older)
             if known_at is None and not loading:
                 await self.curate(policy, asset, interval, start, end, urgent=True)
-            candles = await self.store.curated_bars(policy, asset, interval, start, end, known_at)
-            if known_at is None and not loading:
-                candles = await self._with_gaps(
-                    candles, policy, asset, interval, start, min(end, interval.floor(now - self.grace))
-                )
+            ref = SeriesRef(policy, asset, interval)
+            market = await self.store.curated_bars(policy, asset, interval, start, end, known_at)
+            around = await self.store.curated_around(policy, asset, interval, start, end)
+            shown_to = start if loading else interval.floor(now - self.grace)
             versions = self._versions_in_force(policy, start, end)
+        candles = overlay(market, await self.store.calculated_bars(ref, start, end, known_at))
+        if not include_calculated:
+            candles = [_gap(ref, c.period_start) if c.calculated else c for c in candles]
+        if known_at is None:
+            candles = _with_gaps(ref, candles, start if around.before else None, min(end, shown_to))
         latest = latest_event_time(candles)
         begins = [begin for k in keys if (begin := await self._first_available(k))]
         return Series(
@@ -523,13 +603,13 @@ class HistoricService:
         """The bar in progress comes from the provider of the series' latest closed bar (contract §3)."""
         if provider is not None:
             return self.key(provider, asset, interval)
-        latest = next((c for c in reversed(candles) if not c.is_gap), None)
+        latest = next((c for c in reversed(candles) if c.source is not None), None)
         if latest is None:
             current = interval.floor(self.clock.now())
             recent = await self.store.curated_bars(
                 policy, asset, interval, current - LATEST_BAR_SEARCH * interval.delta, current
             )
-            latest = next((c for c in reversed(recent) if not c.is_gap), None)
+            latest = next((c for c in reversed(recent) if c.source is not None), None)
         return None if latest is None or latest.source is None else self.key(latest.source, asset, interval)
 
     async def _bar_in_progress(self, key: SeriesKey | None) -> Candle | None:
@@ -560,33 +640,6 @@ class HistoricService:
             del self._forming_reads[key]
         self._forming[key] = (self.clock.now(), bar)
 
-    async def _with_gaps(
-        self, candles: list[Candle], policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime
-    ) -> list[Candle]:
-        """Show a period nobody has delivered as a gap. It is not stored while a provider may still have the bar."""
-        firsts = {k.provider: await self.store.first_provider_bar(k) for k in self._offered(asset, interval)}
-        bars = {c.period_start: c for c in candles}
-        for period in interval.starts(start, end):
-            listed = [firsts[k.provider] for k in self._order(policy, asset, interval, period)]
-            if period not in bars and any(first is not None and first <= period for first in listed):
-                bars[period] = replace(Candle.gap(asset, interval, period, GapReason.NO_SOURCE), version=0)
-        return [bars[p] for p in sorted(bars)]
-
-    async def _provider_series(
-        self, key: SeriesKey, start: datetime, end: datetime, known_at: datetime | None
-    ) -> list[Candle]:
-        """The provider's bars as received, with a gap where it was asked and had none."""
-        view = await self._view(key, start, end)
-        if view.first is None:
-            return []
-        bars = {c.period_start: c for c in await self.store.provider_bars(key, start, end, known_at)}
-        if known_at is not None:
-            return list(bars.values())
-        return [
-            bars.get(p) or replace(Candle.gap(key.asset, key.interval, p, GapReason.NO_SOURCE), version=0)
-            for p in key.interval.starts(max(start, view.first), min(end, view.loaded_to))
-        ]
-
     def _versions_in_force(self, policy: str, start: datetime, end: datetime) -> list[int]:
         first = self.config.policy_at(policy, start)
         return [
@@ -601,7 +654,6 @@ class _ProviderView:
     """What one provider has delivered for a range, and what it still owes."""
 
     bars: dict[datetime, Candle]
-    first: datetime | None
     first_date: datetime | None
     loaded_from: datetime
     loaded_to: datetime
@@ -614,6 +666,24 @@ class _ProviderView:
     def not_asked(self, period: datetime) -> bool:
         older = period < self.loaded_from and (self.first_date is None or period >= self.first_date)
         return older or period >= self.loaded_to
+
+
+def _ref(key: SeriesKey) -> SeriesRef:
+    # Policy names have no colon, so the two kinds cannot be taken for each other.
+    return SeriesRef(f"{key.provider}:{key.instrument}", key.asset, key.interval)
+
+
+def _gap(ref: SeriesRef, period: datetime) -> Candle:
+    return replace(Candle.gap(ref.asset, ref.interval, period, GapReason.NO_SOURCE), version=0)
+
+
+def _with_gaps(ref: SeriesRef, candles: list[Candle], start: datetime | None, end: datetime) -> list[Candle]:
+    """Show as a gap any period still without a candle, from `start` or else from the first candle."""
+    bars = {c.period_start: c for c in candles}
+    first = start or min(bars, default=end)
+    for period in ref.interval.starts(first, end):
+        bars.setdefault(period, _gap(ref, period))
+    return [bars[p] for p in sorted(bars)]
 
 
 def _supersedes(chosen: Candle, current: Candle | None, order: Sequence[Source]) -> bool:

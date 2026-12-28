@@ -19,6 +19,7 @@ from pricing_oracle.application.historic_path import (
     SourceUnavailable,
 )
 from pricing_oracle.application.instruments import InstrumentRegistry
+from pricing_oracle.domain.calculated import SeriesRef, fill
 from pricing_oracle.domain.candles import BarChanged, Candle, ChangeReason, GapReason, Interval, SeriesKey
 from pricing_oracle.domain.catalogue import MarketConfig
 from pricing_oracle.domain.prices import Source
@@ -26,6 +27,7 @@ from pricing_oracle.domain.prices import Source
 from ..conftest import HOUR, START, T0, FakeCandleFeed, FakeClock, bar, market
 
 H1 = Interval.HOUR
+REF = SeriesRef("house", "BTC", H1)
 # History starts at midnight; bars begin at START (03:00), so 00:00 to 02:00 is before the first bar.
 ALL = [START + i * HOUR for i in range(6)]
 
@@ -102,11 +104,14 @@ class TestLoading:
 
 
 class TestCurating:
-    async def test_a_bar_the_first_provider_owes_is_left_open(self, store: SqliteCandleStore, clock: FakeClock) -> None:
+    async def test_a_bar_the_first_provider_owes_is_backfilled_meanwhile(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
         svc = service(store, clock, feed(Source.COINBASE, *ALL[1:4], ALL[5], ALL[0]), feed(Source.OKX, *ALL))
         await load(svc)
         curated = await store.curated_bars("house", "BTC", H1, START, T0)
-        assert ALL[4] not in [c.period_start for c in curated]
+        assert [(c.period_start, c.source) for c in curated if c.backfilled] == [(ALL[4], Source.OKX)]
+        assert [m.period_start for m in await store.missing(key())] == [ALL[4]], "it is still asked for"
 
     async def test_act_mdp_15_backfills_from_the_next_provider_after_the_window(
         self, store: SqliteCandleStore, clock: FakeClock
@@ -120,13 +125,18 @@ class TestCurating:
         assert (filled.source, filled.backfilled, filled.is_gap) == (Source.OKX, True, False)
         assert await store.missing(key()) == []
 
-    async def test_act_mdp_15_no_provider_gives_a_gap(self, store: SqliteCandleStore, clock: FakeClock) -> None:
+    async def test_act_mdp_15_no_provider_gives_a_calculated_candle_or_a_gap(
+        self, store: SqliteCandleStore, clock: FakeClock
+    ) -> None:
         svc = service(store, clock, feed(Source.COINBASE, *ALL[:2], *ALL[3:]))
         await load(svc)
         clock.advance(days=8)
         await svc.retry_missing(key())
-        [gap] = await store.curated_bars("house", "BTC", H1, ALL[2], ALL[3])
+        assert await store.curated_bars("house", "BTC", H1, ALL[2], ALL[3]) == []
+        gap = (await svc.series("BTC", H1, START, T0)).candles[2]
         assert gap.is_gap and gap.gap_reason is GapReason.NO_SOURCE and gap.close is None
+        filled = (await svc.series("BTC", H1, START, T0, include_calculated=True)).candles[2]
+        assert filled.calculated and filled.close == Decimal(100)
 
     async def test_an_old_hole_is_filled_at_the_first_load(self, store: SqliteCandleStore, clock: FakeClock) -> None:
         old = T0 - timedelta(days=9)
@@ -237,7 +247,8 @@ class TestStore:
     async def test_rows_cannot_be_updated_or_deleted(self, store: SqliteCandleStore) -> None:
         await store.put_provider(key(), [bar(START)], T0)
         await store.put_curated("house", [bar(START)], T0)
-        for table in ("provider_bars", "curated_bars"):
+        await store.put_calculated(REF, fill(REF, [bar(START)], T0), T0)
+        for table in ("provider_bars", "curated_bars", "calculated_candle_data"):
             with pytest.raises(sqlite3.DatabaseError, match="append-only"):
                 store._conn.execute(f"UPDATE {table} SET close='1'")
             with pytest.raises(sqlite3.DatabaseError, match="append-only"):
@@ -255,7 +266,12 @@ class TestTogether:
 
     def holed(self, store: SqliteCandleStore, clock: FakeClock) -> tuple[HistoricService, FakeCandleFeed]:
         coinbase = feed(Source.COINBASE, *ALL[:2], *ALL[3:])
-        return service(store, clock, coinbase, feed(Source.OKX, *ALL, close="101")), coinbase
+        return service(store, clock, coinbase, feed(Source.OKX, *ALL[:2], *ALL[3:], close="101")), coinbase
+
+    async def load(self, svc: HistoricService) -> None:
+        """OKX's bar for the hole is stored but not used yet, as when the process stopped in between."""
+        await load(svc)
+        await svc.store.put_provider(key(Source.OKX), [bar(ALL[2], Source.OKX, "101")], svc.clock.now())
 
     async def hole(self, store: SqliteCandleStore) -> Candle:
         [found] = await store.curated_bars("house", "BTC", H1, ALL[2], ALL[3])
@@ -263,7 +279,7 @@ class TestTogether:
 
     async def test_queries_at_once_store_one_version(self, store: SqliteCandleStore, clock: FakeClock) -> None:
         svc, _ = self.holed(store, clock)
-        await load(svc)
+        await self.load(svc)
         await asyncio.gather(*(svc.series("BTC", H1, START, T0) for _ in range(5)))
         assert (await self.hole(store)).version == 1
 
@@ -271,7 +287,7 @@ class TestTogether:
         self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         svc, coinbase = self.holed(store, clock)
-        await load(svc)
+        await self.load(svc)
         coinbase.hold(ALL[2])
         put, reached, go = store.put_curated, asyncio.Event(), asyncio.Event()
 
@@ -294,7 +310,7 @@ class TestTogether:
         self, store: SqliteCandleStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         svc, _ = self.holed(store, clock)
-        await load(svc)
+        await self.load(svc)
         put = store.put_curated
 
         async def after_a_correction(policy: str, bars: list[Candle], at: datetime) -> int:

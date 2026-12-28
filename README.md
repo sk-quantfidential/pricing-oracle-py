@@ -12,7 +12,7 @@ Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.3.0 a
 
 | Method and path | Contract | PSAS op |
 |-----------------|----------|---------|
-| `GET /v1/price-series?asset=&interval=&from=&to=&policy=&provider=&known_at=&include_forming=` | H1 GetPriceSeries | OP-0104 |
+| `GET /v1/price-series?asset=&interval=&from=&to=&policy=&provider=&known_at=&include_forming=&include_calculated=` | H1 GetPriceSeries | OP-0104 |
 | `GET /v1/price-updates` (server-sent events `config`, `price`, `bar`) | E1 PriceUpdated, E4 BarChanged | OP-0103 |
 | `GET /v1/asset-catalogue` | C1 | — |
 | `GET /v1/price-policies` | C2 | — |
@@ -37,8 +37,14 @@ and at each refresh, and an unusable one takes only its own asset out.
 Every provider's bars are kept as received (`provider_bars`). Each policy's curated series is built from them
 (`curated_bars`). Both are append-only and versioned, so `known_at` answers what was known at a moment. First loads run
 in the background, collateral first. Refreshes run 30 seconds after each `PO_REFRESH_MINUTES` boundary. A provider that
-is switched off keeps its stored bars and its rank. A gap with `version` 0 is shown but not stored, because a provider
-may still deliver that bar.
+is switched off keeps its stored bars and its rank.
+
+A provider is asked only for history that is not stored, and never for anything before its first date, which is found once
+(`first_dates`). A query for older history answers at once with `history_status: LOADING` while the missing part is read.
+
+Where no provider has a bar, a calculated candle fills the hole at once (`calculated_candle_data`): flat at the last close,
+zero volume. A query gets these only with `include_calculated=true`, marked `calculated`. Otherwise it gets a gap. To change
+the calculation, edit `domain/calculated.py` and rename `ALGORITHM`: stored candles are then calculated again.
 
 ## Synthetic prices
 

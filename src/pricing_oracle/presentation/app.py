@@ -37,6 +37,8 @@ FAILURE_SHOWN_FOR = timedelta(minutes=15)
 
 CORRELATION_HEADER = "X-Correlation-ID"
 PSAS_SERIES = "OP-0104"
+# H1 parameters that are true or false.
+FLAGS = ("include_forming", "include_calculated")
 PSAS_EVENTS = "OP-0103"
 
 
@@ -80,6 +82,8 @@ def candle_json(candle: Candle) -> dict[str, Any]:
         "is_closed": True,
         "backfilled": candle.backfilled,
         "corrected": candle.corrected,
+        "calculated": candle.calculated,
+        "calculation": candle.calculation,
         "incomplete": False,
         "is_gap": candle.is_gap,
         "gap_reason": None if candle.gap_reason is None else candle.gap_reason.value,
@@ -332,7 +336,7 @@ def create_app(container: Container) -> FastAPI:
         violations: list[tuple[str, str]] = [
             (n, "Not accepted by this contract")
             for n in params
-            if n not in {"asset", "interval", "from", "to", "policy", "provider", "known_at", "include_forming"}
+            if n not in {"asset", "interval", "from", "to", "policy", "provider", "known_at", *FLAGS}
         ]
         asset = params.get("asset", "")
         if container.config.asset(asset) is None:
@@ -352,8 +356,7 @@ def create_app(container: Container) -> FastAPI:
                 provider = Source(params["provider"])
             except ValueError:
                 violations.append(("provider", "Not a provider"))
-        if params.get("include_forming", "false") not in {"true", "false"}:
-            violations.append(("include_forming", "true or false"))
+        violations += [(flag, "true or false") for flag in FLAGS if params.get(flag, "false") not in {"true", "false"}]
         moments = _moments(params, ("from", "to", "known_at"), violations)
         if violations or interval is None:
             raise OracleError(
@@ -369,6 +372,7 @@ def create_app(container: Container) -> FastAPI:
                 provider=provider,
                 known_at=moments.get("known_at"),
                 include_forming=params.get("include_forming") == "true",
+                include_calculated=params.get("include_calculated") == "true",
             )
         except SeriesNotOffered as exc:
             raise OracleError(422, "SERIES_NOT_OFFERED", str(exc), psas_op=PSAS_SERIES) from exc

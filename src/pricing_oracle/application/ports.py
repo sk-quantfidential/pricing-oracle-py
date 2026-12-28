@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol
 
+from ..domain.calculated import SeriesRef
 from ..domain.candles import Candle, Interval, MissingBar, SeriesKey
 from ..domain.prices import Asset, Quote, Source
 from ..domain.tradfi import TradFiCandle
@@ -76,6 +77,14 @@ class FirstDate:
     found_at: datetime
 
 
+@dataclass(frozen=True)
+class Around:
+    """Period starts of the market bars on each side of a range. None where there is none."""
+
+    before: datetime | None
+    after: datetime | None
+
+
 class CandleStore(Protocol):
     """Two append-only layers: provider bars as received, and curated bars per policy (contract §3.2).
 
@@ -91,6 +100,26 @@ class CandleStore(Protocol):
     ) -> list[Candle]: ...
 
     async def first_provider_bar(self, key: SeriesKey) -> datetime | None: ...
+
+    async def provider_around(self, key: SeriesKey, start: datetime, end: datetime) -> Around:
+        """The nearest bars before `start` and from `end` on."""
+        ...
+
+    async def curated_around(
+        self, policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime
+    ) -> Around: ...
+
+    async def put_calculated(self, ref: SeriesRef, candles: Sequence[Candle], recorded_at: datetime) -> list[Candle]:
+        """Store candles that differ from their latest version. Returns the versions stored."""
+        ...
+
+    async def calculated_bars(
+        self, ref: SeriesRef, start: datetime, end: datetime, known_at: datetime | None = None
+    ) -> list[Candle]: ...
+
+    async def outdated_calculations(self, ref: SeriesRef, algorithm: str) -> tuple[datetime, datetime] | None:
+        """First and last period whose latest version was made by another algorithm."""
+        ...
 
     async def put_curated(self, policy: str, candles: Sequence[Candle], recorded_at: datetime) -> int: ...
 

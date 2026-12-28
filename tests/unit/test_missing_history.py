@@ -130,8 +130,7 @@ async def test_act_mdp_31_an_old_gap_is_checked_every_30_days(store: SqliteCandl
     feed = coinbase(hole)
     _, schedule, _ = plan(store, clock, feed, config=market(start=LISTED))
     await schedule.load(Source.COINBASE)
-    [gap] = await store.curated_bars("house", "BTC", H1, hole, hole + HOUR)
-    assert gap.is_gap
+    assert await store.curated_bars("house", "BTC", H1, hole, hole + HOUR) == []
     feed.hold(hole)
 
     def asked_again() -> bool:
@@ -145,7 +144,7 @@ async def test_act_mdp_31_an_old_gap_is_checked_every_30_days(store: SqliteCandl
     await schedule.load(Source.COINBASE)
     assert asked_again()
     [found] = await store.curated_bars("house", "BTC", H1, hole, hole + HOUR)
-    assert (found.version, found.source) == (2, Source.COINBASE)
+    assert (found.version, found.source) == (1, Source.COINBASE)
     feed.reset()
     await schedule.load(Source.COINBASE)
     assert not asked_again()

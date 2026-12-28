@@ -9,12 +9,14 @@ import asyncio
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path as FsPath
 from typing import Any
 
-from ..application.ports import FirstDate, LoadState
+from ..application.ports import Around, FirstDate, LoadState
+from ..domain.calculated import SeriesRef
 from ..domain.candles import Candle, GapReason, Interval, MissingBar, SeriesKey
 from ..domain.prices import Asset, Source
 from ..domain.tradfi import TradFiCandle
@@ -41,9 +43,25 @@ CREATE TRIGGER IF NOT EXISTS curated_bars_no_update BEFORE UPDATE ON curated_bar
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS curated_bars_no_delete BEFORE DELETE ON curated_bars
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TABLE IF NOT EXISTS calculated_candle_data (
+    series TEXT NOT NULL, asset TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL,
+    version INTEGER NOT NULL, algorithm TEXT NOT NULL, based_on TEXT NOT NULL,
+    open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL, close TEXT NOT NULL, volume TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (series, asset, interval, period_start, version)
+);
+CREATE TRIGGER IF NOT EXISTS calculated_no_update BEFORE UPDATE ON calculated_candle_data
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS calculated_no_delete BEFORE DELETE ON calculated_candle_data
+BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TABLE IF NOT EXISTS load_state (
     provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL,
-    loaded_to TEXT NOT NULL, complete INTEGER NOT NULL, loaded_from TEXT, gaps_checked TEXT,
+    loaded_to TEXT NOT NULL, complete INTEGER NOT NULL,
+    PRIMARY KEY (provider, instrument, interval)
+);
+CREATE TABLE IF NOT EXISTS load_extent (
+    provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL,
+    loaded_from TEXT NOT NULL, gaps_checked TEXT,
     PRIMARY KEY (provider, instrument, interval)
 );
 CREATE TABLE IF NOT EXISTS first_dates (
@@ -102,6 +120,14 @@ AND version=(SELECT MAX(version) FROM curated_bars v WHERE v.policy=b.policy AND
 AND v.interval=b.interval AND v.period_start=b.period_start AND v.recorded_at<=:known_at)
 ORDER BY period_start
 """
+_LATEST_CALCULATED = """
+SELECT period_start, version, open, high, low, close, volume, algorithm, based_on, recorded_at
+FROM calculated_candle_data b WHERE series=:series AND asset=:asset AND interval=:interval
+AND period_start>=:start AND period_start<:end
+AND version=(SELECT MAX(version) FROM calculated_candle_data v WHERE v.series=b.series AND v.asset=b.asset
+AND v.interval=b.interval AND v.period_start=b.period_start AND v.recorded_at<=:known_at)
+ORDER BY period_start
+"""
 _EVER = "9999"
 
 
@@ -117,10 +143,6 @@ class SqliteCandleStore:
     def __init__(self, path: FsPath | str) -> None:
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.executescript(_SCHEMA)
-        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(load_state)")}
-        for added in ("loaded_from", "gaps_checked"):
-            if added not in columns:
-                self._conn.execute(f"ALTER TABLE load_state ADD COLUMN {added} TEXT")
         self._lock = asyncio.Lock()
 
     def close(self) -> None:
@@ -217,6 +239,120 @@ class SqliteCandleStore:
                 _ids(key),
             ).fetchone()
             return None if row[0] is None else datetime.fromisoformat(row[0])
+
+        return await self._run(work)
+
+    async def provider_around(self, key: SeriesKey, start: datetime, end: datetime) -> Around:
+        return await self._around(
+            "provider_bars WHERE provider=? AND instrument=? AND interval=?", _ids(key), start, end
+        )
+
+    async def curated_around(
+        self, policy: str, asset: Asset, interval: Interval, start: datetime, end: datetime
+    ) -> Around:
+        return await self._around(
+            "curated_bars WHERE policy=? AND asset=? AND interval=? AND gap_reason IS NULL",
+            (policy, asset, interval.value),
+            start,
+            end,
+        )
+
+    async def _around(self, rows: str, ids: tuple[str, str, str], start: datetime, end: datetime) -> Around:
+        def one(pick: str, side: str, moment: datetime) -> datetime | None:
+            row: _Row = self._conn.execute(
+                f"SELECT {pick}(period_start) FROM {rows} AND period_start{side}?",  # noqa: S608
+                (*ids, _period(moment)),
+            ).fetchone()
+            return None if row[0] is None else datetime.fromisoformat(row[0])
+
+        return await self._run(lambda: Around(one("MAX", "<", start), one("MIN", ">=", end)))
+
+    # Calculated candles, for policies' and providers' series alike.
+
+    async def put_calculated(self, ref: SeriesRef, candles: Sequence[Candle], recorded_at: datetime) -> list[Candle]:
+        def work() -> list[Candle]:
+            if not candles:
+                return []
+            current = {
+                c.period_start: c
+                for c in self._calculated(ref, min(c.period_start for c in candles), _after(candles), None)
+            }
+            stored: list[Candle] = []
+            with self._transaction():
+                for c in candles:
+                    old = current.get(c.period_start)
+                    if old is not None and old.same_bar(c):
+                        continue
+                    new = replace(c, version=1 if old is None else old.version + 1)
+                    self._conn.execute(
+                        "INSERT INTO calculated_candle_data VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            ref.name,
+                            ref.asset,
+                            ref.interval.value,
+                            _period(new.period_start),
+                            new.version,
+                            new.calculation,
+                            None if new.based_on is None else _period(new.based_on),
+                            _txt(new.open),
+                            _txt(new.high),
+                            _txt(new.low),
+                            _txt(new.close),
+                            _txt(new.volume),
+                            _stamp(recorded_at),
+                        ),
+                    )
+                    stored.append(new)
+            return stored
+
+        return await self._run(work)
+
+    async def calculated_bars(
+        self, ref: SeriesRef, start: datetime, end: datetime, known_at: datetime | None = None
+    ) -> list[Candle]:
+        return await self._run(lambda: self._calculated(ref, start, end, known_at))
+
+    def _calculated(self, ref: SeriesRef, start: datetime, end: datetime, known_at: datetime | None) -> list[Candle]:
+        rows = self._conn.execute(
+            _LATEST_CALCULATED,
+            {
+                "series": ref.name,
+                "asset": ref.asset,
+                "interval": ref.interval.value,
+                "start": _period(start),
+                "end": _period(end),
+                "known_at": _EVER if known_at is None else _stamp(known_at),
+            },
+        ).fetchall()
+        return [
+            Candle(
+                asset=ref.asset,
+                interval=ref.interval,
+                period_start=datetime.fromisoformat(start_),
+                open=_dec(o),
+                high=_dec(h),
+                low=_dec(low),
+                close=_dec(c),
+                volume=_dec(v),
+                source=None,
+                version=version,
+                recorded_at=datetime.fromisoformat(recorded),
+                calculation=algorithm,
+                based_on=datetime.fromisoformat(based_on),
+            )
+            for start_, version, o, h, low, c, v, algorithm, based_on, recorded in rows
+        ]
+
+    async def outdated_calculations(self, ref: SeriesRef, algorithm: str) -> tuple[datetime, datetime] | None:
+        def work() -> tuple[datetime, datetime] | None:
+            row: _Row = self._conn.execute(
+                "SELECT MIN(period_start), MAX(period_start) FROM calculated_candle_data b "
+                "WHERE series=? AND asset=? AND interval=? AND algorithm<>? AND version=(SELECT MAX(version) "
+                "FROM calculated_candle_data v WHERE v.series=b.series AND v.asset=b.asset "
+                "AND v.interval=b.interval AND v.period_start=b.period_start)",
+                (ref.name, ref.asset, ref.interval.value, algorithm),
+            ).fetchone()
+            return None if row[0] is None else (datetime.fromisoformat(row[0]), datetime.fromisoformat(row[1]))
 
         return await self._run(work)
 
@@ -326,7 +462,8 @@ class SqliteCandleStore:
     async def load_state(self, key: SeriesKey, default_from: datetime) -> LoadState | None:
         def work() -> LoadState | None:
             row: _Row | None = self._conn.execute(
-                "SELECT loaded_from, loaded_to, complete, gaps_checked FROM load_state "
+                "SELECT loaded_from, loaded_to, complete, gaps_checked "
+                "FROM load_state LEFT JOIN load_extent USING (provider, instrument, interval) "
                 "WHERE provider=? AND instrument=? AND interval=?",
                 _ids(key),
             ).fetchone()
@@ -340,18 +477,16 @@ class SqliteCandleStore:
 
     async def set_load_state(self, key: SeriesKey, state: LoadState) -> None:
         def work() -> None:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO load_state "
-                "(provider, instrument, interval, loaded_from, loaded_to, complete, gaps_checked) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (
-                    *_ids(key),
-                    _period(state.loaded_from),
-                    _period(state.loaded_to),
-                    int(state.complete),
-                    None if state.gaps_checked is None else _stamp(state.gaps_checked),
-                ),
-            )
+            checked = None if state.gaps_checked is None else _stamp(state.gaps_checked)
+            with self._transaction():
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO load_state VALUES (?,?,?,?,?)",
+                    (*_ids(key), _period(state.loaded_to), int(state.complete)),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO load_extent VALUES (?,?,?,?,?)",
+                    (*_ids(key), _period(state.loaded_from), checked),
+                )
 
         await self._run(work)
 

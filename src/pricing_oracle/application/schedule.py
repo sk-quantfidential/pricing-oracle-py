@@ -77,6 +77,7 @@ class HistorySchedule:
             pending = [key for key in pending if not await self._extend(key)]
         for key in self.history.keys(provider):
             await self._check_old_gaps(key)
+            await self.history.recalculate(key)
 
     async def _check_old_gaps(self, key: SeriesKey) -> None:
         try:
