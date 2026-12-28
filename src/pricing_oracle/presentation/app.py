@@ -100,6 +100,7 @@ def series_json(series: Series) -> dict[str, Any]:
         "latest_event_time": _ts(series.latest_event_time),
         "stale": series.stale,
         "history_status": series.history_status.value,
+        "first_available": _ts(series.first_available),
     }
 
 

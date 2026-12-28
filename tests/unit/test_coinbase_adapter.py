@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -50,6 +50,26 @@ async def test_candle_feed_maps_assets_and_missing() -> None:
     [candle] = result.candles
     assert (candle.source, candle.close, candle.volume) == (Source.COINBASE, Decimal("180.12"), Decimal("7.5"))
     assert result.missing == [T0 + HOUR]
+
+
+async def test_first_date_is_found_past_empty_years_and_not_misled_by_a_later_gap() -> None:
+    listed = datetime(2019, 2, 26, tzinfo=UTC)
+    asked: list[datetime] = []
+
+    class Listed(FakeClient):
+        async def get_candles(
+            self, product_id: str, granularity: Granularity, start: datetime, end: datetime, *, now: datetime
+        ) -> CandleSeries:
+            assert granularity is Granularity.ONE_DAY
+            asked.append(start)
+            found = [CbCandle(product_id, listed, granularity, *(Decimal(1),) * 4, Decimal(1))]
+            return CandleSeries(product_id, granularity, start, end, tuple(found if start <= listed < end else ()), ())
+
+    feed = CoinbaseCandleFeed(Listed())  # type: ignore[arg-type]
+    assert await feed.first_date(SOL, T0) == listed
+    assert len(asked) == 6 and asked[0].year == 2015
+    asked.clear()
+    assert await feed.first_date(SOL, datetime(2019, 1, 1, tzinfo=UTC)) is None
 
 
 async def test_instrument_check() -> None:

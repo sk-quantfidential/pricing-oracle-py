@@ -39,6 +39,10 @@ class CandleFeed(Protocol):
 
     async def fetch(self, key: SeriesKey, start: datetime, end: datetime, now: datetime) -> FetchResult: ...
 
+    async def first_date(self, key: SeriesKey, now: datetime) -> datetime | None:
+        """The first day the provider has bars for, or None when it has none at all. Raises when it did not answer."""
+        ...
+
     async def forming(self, key: SeriesKey, now: datetime) -> Candle | None:
         """The provider's own unfinished bar, or None when it has none yet."""
         ...
@@ -52,10 +56,24 @@ class InstrumentChecker(Protocol):
 
 @dataclass(frozen=True)
 class LoadState:
-    """How far a provider's series has been read. `complete` once the first load has caught up with the clock."""
+    """The one unbroken range of a provider's series that it has been asked for, bars or not.
 
+    `complete` once the first load has caught up with the clock.
+    """
+
+    loaded_from: datetime
     loaded_to: datetime
     complete: bool
+    # When bars missing for longer than the hourly retries last were asked for again.
+    gaps_checked: datetime | None = None
+
+
+@dataclass(frozen=True)
+class FirstDate:
+    """Where a provider's history of an instrument begins, and when the provider was asked."""
+
+    day: datetime
+    found_at: datetime
 
 
 class CandleStore(Protocol):
@@ -86,7 +104,13 @@ class CandleStore(Protocol):
         known_at: datetime | None = None,
     ) -> list[Candle]: ...
 
-    async def load_state(self, key: SeriesKey) -> LoadState | None: ...
+    async def first_date(self, key: SeriesKey) -> FirstDate | None: ...
+
+    async def set_first_date(self, key: SeriesKey, first: FirstDate) -> None: ...
+
+    async def load_state(self, key: SeriesKey, default_from: datetime) -> LoadState | None:
+        """`default_from` is where a load recorded before `loaded_from` was kept is taken to have started."""
+        ...
 
     async def set_load_state(self, key: SeriesKey, state: LoadState) -> None: ...
 

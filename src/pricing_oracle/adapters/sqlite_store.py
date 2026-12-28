@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path as FsPath
 from typing import Any
 
-from ..application.ports import LoadState
+from ..application.ports import FirstDate, LoadState
 from ..domain.candles import Candle, GapReason, Interval, MissingBar, SeriesKey
 from ..domain.prices import Asset, Source
 from ..domain.tradfi import TradFiCandle
@@ -43,8 +43,12 @@ CREATE TRIGGER IF NOT EXISTS curated_bars_no_delete BEFORE DELETE ON curated_bar
 BEGIN SELECT RAISE(ABORT, 'candles are append-only'); END;
 CREATE TABLE IF NOT EXISTS load_state (
     provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL,
-    loaded_to TEXT NOT NULL, complete INTEGER NOT NULL,
+    loaded_to TEXT NOT NULL, complete INTEGER NOT NULL, loaded_from TEXT, gaps_checked TEXT,
     PRIMARY KEY (provider, instrument, interval)
+);
+CREATE TABLE IF NOT EXISTS first_dates (
+    provider TEXT NOT NULL, instrument TEXT NOT NULL, day TEXT NOT NULL, found_at TEXT NOT NULL,
+    PRIMARY KEY (provider, instrument)
 );
 CREATE TABLE IF NOT EXISTS missing_provider_bars (
     provider TEXT NOT NULL, instrument TEXT NOT NULL, interval TEXT NOT NULL, period_start TEXT NOT NULL,
@@ -113,6 +117,10 @@ class SqliteCandleStore:
     def __init__(self, path: FsPath | str) -> None:
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.executescript(_SCHEMA)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(load_state)")}
+        for added in ("loaded_from", "gaps_checked"):
+            if added not in columns:
+                self._conn.execute(f"ALTER TABLE load_state ADD COLUMN {added} TEXT")
         self._lock = asyncio.Lock()
 
     def close(self) -> None:
@@ -296,21 +304,53 @@ class SqliteCandleStore:
 
     # Progress and missing bars: working state, not history.
 
-    async def load_state(self, key: SeriesKey) -> LoadState | None:
+    async def first_date(self, key: SeriesKey) -> FirstDate | None:
+        def work() -> FirstDate | None:
+            row: _Row | None = self._conn.execute(
+                "SELECT day, found_at FROM first_dates WHERE provider=? AND instrument=?",
+                (key.provider.value, key.instrument),
+            ).fetchone()
+            return None if row is None else FirstDate(*(datetime.fromisoformat(v) for v in row))
+
+        return await self._run(work)
+
+    async def set_first_date(self, key: SeriesKey, first: FirstDate) -> None:
+        def work() -> None:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO first_dates VALUES (?,?,?,?)",
+                (key.provider.value, key.instrument, _period(first.day), _stamp(first.found_at)),
+            )
+
+        await self._run(work)
+
+    async def load_state(self, key: SeriesKey, default_from: datetime) -> LoadState | None:
         def work() -> LoadState | None:
             row: _Row | None = self._conn.execute(
-                "SELECT loaded_to, complete FROM load_state WHERE provider=? AND instrument=? AND interval=?",
+                "SELECT loaded_from, loaded_to, complete, gaps_checked FROM load_state "
+                "WHERE provider=? AND instrument=? AND interval=?",
                 _ids(key),
             ).fetchone()
-            return None if row is None else LoadState(datetime.fromisoformat(row[0]), bool(row[1]))
+            if row is None:
+                return None
+            start = default_from if row[0] is None else datetime.fromisoformat(row[0])
+            checked = None if row[3] is None else datetime.fromisoformat(row[3])
+            return LoadState(start, datetime.fromisoformat(row[1]), bool(row[2]), checked)
 
         return await self._run(work)
 
     async def set_load_state(self, key: SeriesKey, state: LoadState) -> None:
         def work() -> None:
             self._conn.execute(
-                "INSERT OR REPLACE INTO load_state VALUES (?,?,?,?,?)",
-                (*_ids(key), _period(state.loaded_to), int(state.complete)),
+                "INSERT OR REPLACE INTO load_state "
+                "(provider, instrument, interval, loaded_from, loaded_to, complete, gaps_checked) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    *_ids(key),
+                    _period(state.loaded_from),
+                    _period(state.loaded_to),
+                    int(state.complete),
+                    None if state.gaps_checked is None else _stamp(state.gaps_checked),
+                ),
             )
 
         await self._run(work)

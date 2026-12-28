@@ -69,10 +69,10 @@ class TestLoading:
         coinbase.fail = True
         with pytest.raises(SourceUnavailable):
             await svc.advance(key())
-        assert await store.load_state(key()) is None
+        assert await store.load_state(key(), T0) is None
 
     async def test_long_history_is_read_in_chunks(self, store: SqliteCandleStore, clock: FakeClock) -> None:
-        coinbase = feed(Source.COINBASE, *ALL)
+        coinbase = feed(Source.COINBASE, T0 - timedelta(days=30), *ALL)
         svc = service(store, clock, coinbase, config=market(start=T0 - timedelta(days=30)))
         assert not await svc.advance(key())
         assert (await svc.series("BTC", H1, START)).history_status is HistoryStatus.LOADING
