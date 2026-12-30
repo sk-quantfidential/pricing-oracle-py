@@ -20,7 +20,8 @@ class Environment(StrEnum):
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PO_", extra="forbid")
 
-    environment: Environment = Environment.DEVELOPMENT
+    # No default: a service that is not told where it runs must not pass for DEVELOPMENT (contract §5.1, XD-02).
+    environment: Environment
     host: str = "127.0.0.1"
     port: int = 8100
     candle_db_path: Path = Path("candles.sqlite3")
@@ -51,6 +52,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _safe_outside_development(self) -> Settings:
+        external = {
+            "PO_ENABLE_COINBASE": self.enable_coinbase,
+            "PO_ENABLE_DERIBIT": self.enable_deribit,
+            "PO_ENABLE_OKX": self.enable_okx,
+            "PO_ENABLE_YAHOO": self.enable_yahoo,
+        }
+        switched_on = ", ".join(name for name, enabled in external.items() if enabled)
+        if self.environment is not Environment.DEVELOPMENT and switched_on:
+            # No setting lifts this: provider licences come first (contract §5.1, XD-01, XD-03).
+            raise ValueError(f"External market data is blocked outside DEVELOPMENT; switch off {switched_on}")
         if self.environment is not Environment.DEVELOPMENT and not (
             self.tls_cert_path and self.tls_key_path and self.client_ca_path
         ):
