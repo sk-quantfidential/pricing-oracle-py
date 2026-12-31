@@ -20,7 +20,11 @@ Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.5.0 a
 | `GET /ready` | Ready while an asset accepted as collateral has a fresh price | — |
 
 Errors are `common.v1.ErrorResponse` bodies. Outside DEVELOPMENT the service listens only over mTLS and refuses
-callers without a certificate from the configured CA.
+callers without a certificate from the configured CA. A caller must also be on the PSAS §7 list of service
+callers: its certificate names it in one URI, `spiffe://<PO_TRUST_DOMAIN>/<workload id>`. Allowed: `crypto-credit-bff` and `margin-monitor`.
+Any other connection is closed before a request is read, health checks included. A refused certificate from our CA is
+logged; one from another CA, or none, fails in the TLS handshake and is not. The list is in `presentation/callers.py`;
+no setting widens it.
 
 Not built yet: 4h and 1w bars, history import and correction, the metrics of service spec §7, and the version fields on
 H2 candles.
@@ -71,7 +75,7 @@ any of the four sources above is switched on, or its candle store already holds 
 
 `PO_ENVIRONMENT` (required: `DEVELOPMENT`, `STAGING` or `PRODUCTION`), `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
 `PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_ENABLE_YAHOO`, `PO_ENABLE_SYNTHETIC`,
-`PO_TRADFI_INSTRUMENTS`, `PO_REFRESH_MINUTES`, `PO_MARKET_DATA_CONFIG_PATH`. No API keys: market data is public.
+`PO_TRADFI_INSTRUMENTS`, `PO_REFRESH_MINUTES`, `PO_MARKET_DATA_CONFIG_PATH`, `PO_TRUST_DOMAIN`. No API keys: market data is public.
 
 ## Development
 

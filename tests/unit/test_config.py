@@ -28,6 +28,7 @@ def outside_development(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
     monkeypatch.setenv("PO_ENVIRONMENT", request.param)
     for name in ("TLS_CERT", "TLS_KEY", "CLIENT_CA"):
         monkeypatch.setenv(f"PO_{name}_PATH", "/run/x.pem")
+    monkeypatch.setenv("PO_TRUST_DOMAIN", "staging.example")
     for name in EXTERNAL:
         monkeypatch.setenv(f"PO_ENABLE_{name}", "false")
 

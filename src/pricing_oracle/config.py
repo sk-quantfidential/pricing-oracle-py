@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     tls_cert_path: Path | None = None
     tls_key_path: Path | None = None
     client_ca_path: Path | None = None
+    # The SPIFFE trust domain of this deployment's workload certificates. Each deployment has its own, so a certificate
+    # from another one is refused. Who may call is fixed in presentation/callers.py.
+    trust_domain: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]*$")
     enable_coinbase: bool = True
     enable_deribit: bool = True
     enable_okx: bool = True
@@ -71,4 +74,15 @@ class Settings(BaseSettings):
         if self.environment is not Environment.DEVELOPMENT and self.market_data_config_path is not None:
             # Changing a price policy takes two people; until Reference Data exists that is the reviewed file (§3).
             raise ValueError("Outside DEVELOPMENT only the asset and policy file shipped with the service is used")
+        return self
+
+    @model_validator(mode="after")
+    def _callers_are_known(self) -> Settings:
+        if self.client_ca_path and self.trust_domain is None:
+            raise ValueError("mTLS needs PO_TRUST_DOMAIN: a certificate from the CA does not say who may call")
+        if (self.client_ca_path or self.trust_domain) and not (
+            self.client_ca_path and self.tls_cert_path and self.tls_key_path
+        ):
+            # Otherwise the service would start on plain HTTP, with no caller check, for someone who asked for one.
+            raise ValueError("mTLS needs all of the certificate, the key and the client CA")
         return self

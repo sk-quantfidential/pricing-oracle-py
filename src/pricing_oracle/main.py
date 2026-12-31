@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -36,6 +35,7 @@ from .application.tradfi_path import TradFiService
 from .config import Environment, Settings
 from .domain.prices import Source
 from .presentation.app import Container, create_app
+from .presentation.callers import mtls_options
 
 
 @asynccontextmanager
@@ -118,12 +118,10 @@ def main() -> None:
 
     tls: dict[str, object] = {}
     if settings.tls_cert_path and settings.tls_key_path and settings.client_ca_path:
-        tls = {
-            "ssl_certfile": str(settings.tls_cert_path),
-            "ssl_keyfile": str(settings.tls_key_path),
-            "ssl_ca_certs": str(settings.client_ca_path),
-            "ssl_cert_reqs": ssl.CERT_REQUIRED,
-        }
+        assert settings.trust_domain  # Settings refuse a client CA without one
+        tls = mtls_options(
+            settings.tls_cert_path, settings.tls_key_path, settings.client_ca_path, settings.trust_domain
+        )
     uvicorn.run(app, host=settings.host, port=settings.port, **tls)  # type: ignore[arg-type]
 
 
