@@ -99,7 +99,7 @@ class CoinbaseQuoteFeed:
         while True:
             try:
                 ticker = await asyncio.wait_for(anext(tickers), self._silence)
-            except (TimeoutError, StopAsyncIteration):
+            except TimeoutError, StopAsyncIteration:
                 return
             if self._instruments() != instruments:
                 return
