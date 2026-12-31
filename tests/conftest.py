@@ -22,6 +22,12 @@ HOUR = timedelta(hours=1)
 START = T0 - 6 * HOUR
 
 
+@pytest.fixture(autouse=True)
+def _in_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The environment has no default (contract §5.1), so tests state it."""
+    monkeypatch.setenv("PO_ENVIRONMENT", "DEVELOPMENT")
+
+
 def market(
     *,
     live: dict[str, list[str]] | None = None,
