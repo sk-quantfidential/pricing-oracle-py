@@ -93,8 +93,8 @@ class Service:
 
     def __init__(self, ca: Authority) -> None:
         self.ca, self.reached = ca, 0
-        cert, key = ca.issue(x509.IPAddress(ip_address("127.0.0.1")))
-        options = mtls_options(cert, key, ca.path, DOMAIN)
+        self.cert, self.key = ca.issue(x509.IPAddress(ip_address("127.0.0.1")))
+        options = mtls_options(self.cert, self.key, ca.path, DOMAIN)
         self.server = uvicorn.Server(
             uvicorn.Config(self.app, interface="asgi3", host="127.0.0.1", port=0, lifespan="off", **options)
         )

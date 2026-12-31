@@ -14,6 +14,8 @@ from typing import Any
 
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
+from ..workload_tls import ReloadingContext
+
 _log = logging.getLogger(__name__)
 
 # Workload ids from the PSAS list. Not a setting: adding a caller is a reviewed change to the PSAS, then to this line.
@@ -55,6 +57,8 @@ def mtls_options(cert: Path, key: Path, client_ca: Path, trust_domain: str) -> d
         "ssl_keyfile": str(key),
         "ssl_ca_certs": str(client_ca),
         "ssl_cert_reqs": ssl.CERT_REQUIRED,
+        # uvicorn would read the files once. This builds the same context again when they are renewed.
+        "ssl_context_factory": lambda _config, build: ReloadingContext(build, (cert, key, client_ca)),
         "http": caller_checked_protocol(trust_domain),
         # A WebSocket upgrade would hand the connection to another protocol. This service has none.
         "ws": "none",

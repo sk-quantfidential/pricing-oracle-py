@@ -15,7 +15,7 @@ dependencies = [
     "yfinance-client-gw>=0.1.0",
     "fastapi>=0.115",
     "pydantic-settings>=2.6",
-    "uvicorn>=0.32",
+    "uvicorn>=0.47",
 ]
 
 [tool.uv.sources]
