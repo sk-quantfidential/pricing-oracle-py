@@ -145,6 +145,11 @@ class SqliteCandleStore:
         self._conn.executescript(_SCHEMA)
         self._lock = asyncio.Lock()
 
+    def holds_prices(self) -> bool:
+        """Whether any candle was ever stored, from any source."""
+        tables = ("provider_bars", "curated_bars", "calculated_candle_data", "tradfi_candles")
+        return any(self._conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in tables)  # noqa: S608
+
     def close(self) -> None:
         self._conn.close()
 

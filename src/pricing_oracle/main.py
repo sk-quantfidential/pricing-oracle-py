@@ -33,7 +33,7 @@ from .application.historic_path import HistoricService
 from .application.instruments import InstrumentRegistry
 from .application.ports import CandleFeed, QuoteFeed
 from .application.tradfi_path import TradFiService
-from .config import Settings
+from .config import Environment, Settings
 from .domain.prices import Source
 from .presentation.app import Container, create_app
 
@@ -92,6 +92,10 @@ def build(settings: Settings) -> Container:
         candle_feeds[Source.SYNTHETIC] = SyntheticCandleFeed()
         quote_feeds.append(SyntheticQuoteFeed(partial(registry.live, Source.SYNTHETIC), clock))
     store = SqliteCandleStore(settings.candle_db_path)
+    if settings.environment is not Environment.DEVELOPMENT and store.holds_prices():
+        store.close()
+        # Stored bars are served with every provider switched off, so a DEVELOPMENT store would get round the block.
+        raise ValueError("The candle store already holds prices: outside DEVELOPMENT it must start empty (XD-04)")
     tradfi = (
         TradFiService(YahooTradFiFeed(), store, clock, settings.tradfi_instruments) if settings.enable_yahoo else None
     )
@@ -109,7 +113,7 @@ def build(settings: Settings) -> Container:
 
 
 def main() -> None:
-    settings = Settings()
+    settings = Settings()  # type: ignore[call-arg]  # read from PO_*; a missing environment is refused here
     app = create_app(build(settings))
 
     tls: dict[str, object] = {}

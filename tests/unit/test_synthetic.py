@@ -53,5 +53,7 @@ def test_refused_outside_development(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PO_ENABLE_SYNTHETIC", "true")
     for name in ("TLS_CERT", "TLS_KEY", "CLIENT_CA"):
         monkeypatch.setenv(f"PO_{name}_PATH", "/run/x.pem")
+    for name in ("COINBASE", "DERIBIT", "OKX", "YAHOO"):
+        monkeypatch.setenv(f"PO_ENABLE_{name}", "false")
     with pytest.raises(ValueError, match="Synthetic prices are for DEVELOPMENT only"):
         Settings()
