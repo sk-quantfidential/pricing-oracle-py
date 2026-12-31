@@ -29,6 +29,8 @@ no setting widens it.
 Renewed certificate, key and CA files are used from the next connection on, with no restart (PSAS §7 *Workload certificate
 renewal*, `workload_tls.py`). Files that cannot be used are logged as a warning, and the last good ones stay in use.
 
+A caller whose certificate has expired is refused, even when it resumes a session, and its open connections are closed.
+
 Not built yet: 4h and 1w bars, history import and correction, the metrics of service spec §7, and the version fields on
 H2 candles.
 
