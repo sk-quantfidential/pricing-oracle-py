@@ -4,8 +4,8 @@ The Pricing Oracle: the one place prices enter the crypto credit system. It read
 market-data gateways, selects a price per asset by the source hierarchy, flags stale and divergent prices, keeps an
 append-only candle history with missing-bar repair, and serves both delivery paths.
 
-Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.3.0 and
-`specs/contracts/market-data/market_data_delivery_paths.md` v0.4.0, and
+Spec: TSE `specs/services/crypto-credit/pricing_oracle_service_spec.md` v0.5.0 and
+`specs/contracts/market-data/market_data_delivery_paths.md` v0.7.0, and
 `specs/contracts/market-data/asset_catalogue_and_price_policies.md` v0.2.0.
 
 ## Interfaces
@@ -71,9 +71,12 @@ them outside DEVELOPMENT.
 
 Gateways are pinned to commits.
 
+**External data is blocked outside DEVELOPMENT** (contract §5.1). The service refuses to start in STAGING or PRODUCTION while
+any of the four sources above is switched on, or its candle store already holds prices. No setting lifts this: provider licences must be recorded and enforced first.
+
 ## Configuration
 
-`PO_ENVIRONMENT`, `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
+`PO_ENVIRONMENT` (required: `DEVELOPMENT`, `STAGING` or `PRODUCTION`), `PO_HOST`, `PO_PORT`, `PO_CANDLE_DB_PATH`, `PO_TLS_CERT_PATH`, `PO_TLS_KEY_PATH`,
 `PO_CLIENT_CA_PATH`, `PO_ENABLE_COINBASE`, `PO_ENABLE_DERIBIT`, `PO_ENABLE_OKX`, `PO_ENABLE_YAHOO`, `PO_ENABLE_SYNTHETIC`,
 `PO_TRADFI_INSTRUMENTS`, `PO_REFRESH_MINUTES`, `PO_MARKET_DATA_CONFIG_PATH`, `PO_TRUST_DOMAIN`. No API keys: market data is public.
 
@@ -82,5 +85,5 @@ Gateways are pinned to commits.
 ```bash
 uv sync
 uv run ruff check src tests && uv run ruff format --check src tests && uv run mypy && uv run pytest -q
-uv run python -m pricing_oracle.main
+PO_ENVIRONMENT=DEVELOPMENT uv run python -m pricing_oracle.main
 ```

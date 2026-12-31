@@ -22,7 +22,7 @@ the name is proposed there too.
 
 ## Testing
 
-216 tests pass; ruff and mypy clean. The new tests run a real TLS server with certificates from a throwaway CA. With the check
+240 tests pass; ruff and mypy clean. The new tests run a real TLS server with certificates from a throwaway CA. With the check
 switched off, nine of them fail.
 
 ## Notes
@@ -32,8 +32,7 @@ switched off, nine of them fail.
 - It extends uvicorn's `H11Protocol`, because uvicorn does not pass the client certificate to the app. `uv.lock` pins the
   version, and the TLS tests fail if an upgrade breaks it.
 - The tests make throwaway certificates, so `cryptography` joins the development dependencies. It is not in the image.
-- PR 8 conflicts with this in `tests/unit/test_config.py`. Whichever merges second keeps PR 8's version and adds `PO_TRUST_DOMAIN` to its
-  `outside_development` fixture.
+- Merged with PR 8 (external data block): its settings tests now also set `PO_TRUST_DOMAIN`.
 - Not changed here: a listed caller can resume a TLS session for up to 2 hours after its certificate expires. It needs that
   caller's own session secret.
 - Separately reviewed: nothing blocking. Its findings are fixed or listed here; the fixes were not reviewed again.
