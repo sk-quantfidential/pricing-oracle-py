@@ -14,6 +14,7 @@ def test_mtls_required_outside_development(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("PO_TLS_CERT_PATH", "/run/cert.pem")
     monkeypatch.setenv("PO_TLS_KEY_PATH", "/run/key.pem")
     monkeypatch.setenv("PO_CLIENT_CA_PATH", "/run/ca.pem")
+    monkeypatch.setenv("PO_TRUST_DOMAIN", "staging.example")
     assert Settings().client_ca_path == Path("/run/ca.pem")
 
 
