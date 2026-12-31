@@ -18,6 +18,8 @@ from .prices import Source
 NEW_YORK = ZoneInfo("America/New_York")
 SESSION_CLOSE = time(16, 0)
 DEFAULT_INSTRUMENTS = {"IBIT": "USD", "ETHA": "USD", "^GSPC": "USD", "^VIX": "USD", "DX-Y.NYB": "USD", "^IRX": "USD"}
+# Yields in percent, not prices: they can be zero or negative (contract H2).
+YIELDS = frozenset({"^IRX"})
 
 
 def _easter(year: int) -> date:
@@ -133,8 +135,10 @@ class TradFiCandle:
             if any(p is not None for p in prices):
                 raise ValueError("A gap has no prices")
             return
-        if self.source is None or any(p is None or p <= 0 for p in prices):
-            raise ValueError("A candle needs a source and four positive prices")
+        if self.source is None or any(p is None for p in prices):
+            raise ValueError("A candle needs a source and four values")
+        if self.instrument not in YIELDS and any(p is not None and p <= 0 for p in prices):
+            raise ValueError("Prices must be positive")
         o, h, low, c = (p for p in prices if p is not None)
         if not (low <= min(o, c) and h >= max(o, c)):
             raise ValueError("Candle high and low must bound open and close")

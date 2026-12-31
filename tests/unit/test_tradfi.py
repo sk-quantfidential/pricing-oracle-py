@@ -32,9 +32,9 @@ class FakeYahoo:
     bars: dict[date, TradFiCandle] = field(default_factory=dict)
     calls: list[tuple[str, date, date]] = field(default_factory=list)
 
-    def hold(self, *days: date, close: str = "52.37") -> None:
+    def hold(self, *days: date, close: str = "52.37", instrument: str = "IBIT") -> None:
         for d in days:
-            self.bars[d] = bar(d, close)
+            self.bars[d] = bar(d, close, instrument)
 
     async def fetch(self, instrument: str, first: date, last: date) -> list[TradFiCandle]:
         self.calls.append((instrument, first, last))
@@ -94,6 +94,19 @@ class TestTradFiService:
         assert await svc.ingest("IBIT") == 4
         assert yahoo.calls == [("IBIT", MON, THU)]
         assert await store.last_tradfi_session("IBIT") == THU
+
+    async def test_a_yield_can_be_zero_or_negative_but_a_price_cannot(
+        self, yahoo: FakeYahoo, store: SqliteCandleStore
+    ) -> None:
+        svc = TradFiService(yahoo, store, FakeClock(AFTER_CLOSE), {"IBIT": "USD", "^IRX": "USD"}, history_start=MON)
+        yahoo.hold(MON, close="0.003", instrument="^IRX")
+        yahoo.hold(TUE, close="0", instrument="^IRX")
+        yahoo.hold(WED, THU, close="-0.028", instrument="^IRX")
+        assert await svc.ingest("^IRX") == 4
+        series = await svc.series("^IRX", datetime(2026, 12, 14, tzinfo=UTC), None)
+        assert [c.close for c in series.candles] == [Decimal(x) for x in ("0.003", "0", "-0.028", "-0.028")]
+        with pytest.raises(ValueError):
+            bar(TUE, "0")
 
     async def test_missing_session_is_a_gap_and_weekends_are_not_returned(
         self, service: tuple[TradFiService, FakeClock], yahoo: FakeYahoo
