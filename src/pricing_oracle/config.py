@@ -69,4 +69,9 @@ class Settings(BaseSettings):
     def _callers_are_known(self) -> Settings:
         if self.client_ca_path and self.trust_domain is None:
             raise ValueError("mTLS needs PO_TRUST_DOMAIN: a certificate from the CA does not say who may call")
+        if (self.client_ca_path or self.trust_domain) and not (
+            self.client_ca_path and self.tls_cert_path and self.tls_key_path
+        ):
+            # Otherwise the service would start on plain HTTP, with no caller check, for someone who asked for one.
+            raise ValueError("mTLS needs all of the certificate, the key and the client CA")
         return self

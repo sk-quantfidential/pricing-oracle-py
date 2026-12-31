@@ -146,6 +146,10 @@ def test_a_listed_caller_is_served(service: Service, ca: Authority, workload: st
     assert service.reached == 1
 
 
+def test_a_dns_name_beside_the_uri_changes_nothing(service: Service, ca: Authority) -> None:
+    assert service.get(ca.issue(x509.DNSName("bff.internal"), uri("crypto-credit-bff"))) == 200
+
+
 @pytest.mark.parametrize(
     "names",
     [
@@ -163,7 +167,7 @@ def test_any_other_internal_certificate_is_refused_and_logged(
 ) -> None:
     client = ca.issue(*names, common_name="crypto-credit-bff")
     for path in ("/v1/anything", "/health"):
-        with pytest.raises(httpx.TransportError):
+        with pytest.raises((httpx.NetworkError, httpx.RemoteProtocolError)):
             service.get(client, path)
     assert service.reached == 0
     assert caplog.text.count("Refused a caller") == 2
@@ -172,7 +176,7 @@ def test_any_other_internal_certificate_is_refused_and_logged(
 def test_no_certificate_or_one_from_another_ca_is_refused(service: Service, tmp_path: Path) -> None:
     stranger = Authority(tmp_path, "other-ca").issue(uri("crypto-credit-bff"))
     for client in (None, stranger):
-        with pytest.raises(httpx.TransportError):
+        with pytest.raises((httpx.NetworkError, httpx.RemoteProtocolError)):
             service.get(client)
     assert service.reached == 0
 
@@ -188,8 +192,8 @@ def test_a_request_sent_with_the_handshake_is_not_read(service: Service, ca: Aut
             try:
                 tls.sendall(b"GET /v1/anything HTTP/1.1\r\nHost: x\r\n\r\n")
                 assert tls.recv(1) == b""
-            except OSError:
-                pass  # Reset: refused.
+            except ConnectionError:
+                pass  # Reset: refused. A timeout is not a refusal.
     assert service.reached == 0
 
 
@@ -235,6 +239,15 @@ def test_a_client_ca_needs_a_trust_domain(monkeypatch: pytest.MonkeyPatch) -> No
         Settings()
     monkeypatch.setenv("PO_TRUST_DOMAIN", "a.example/b")
     with pytest.raises(ValueError, match="trust_domain"):
+        Settings()
+
+
+@pytest.mark.parametrize("missing", ["TLS_CERT_PATH", "TLS_KEY_PATH", "CLIENT_CA_PATH"])
+def test_half_an_mtls_setup_never_falls_back_to_plain_http(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    staging(monkeypatch)
+    monkeypatch.setenv("PO_ENVIRONMENT", "DEVELOPMENT")
+    monkeypatch.delenv(f"PO_{missing}")
+    with pytest.raises(ValueError, match="mTLS needs all"):
         Settings()
 
 
