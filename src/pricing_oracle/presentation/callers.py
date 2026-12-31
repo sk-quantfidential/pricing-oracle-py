@@ -1,7 +1,8 @@
 """Which service is calling, read from its certificate (PSAS §7 *Service callers*, P5, P9).
 
 A certificate from the internal CA proves only that the caller is one of our services. This decides whether it is one
-that may call this service. It is decided once, when the connection opens, so no route can be reached around it."""
+that may call this service. It is decided when the connection opens, so no route can be reached around it, and ends
+when the certificate expires."""
 
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ from ..workload_tls import ReloadingContext
 
 _log = logging.getLogger(__name__)
 
+# How often an open connection's certificate is checked for expiry, at least. Timers do not follow a changed clock.
+RECHECK_S = 60.0
+
 # Workload ids from the PSAS list. Not a setting: adding a caller is a reviewed change to the PSAS, then to this line.
 ALLOWED_CALLERS = ("crypto-credit-bff", "margin-monitor")
 
@@ -28,11 +32,6 @@ def certificate_names(certificate: Mapping[str, Any] | None) -> list[str]:
     return [value for kind, value in (certificate or {}).get("subjectAltName", ()) if kind == "URI"]
 
 
-def seconds_left(certificate: Mapping[str, Any]) -> float:
-    """How long the certificate is still valid."""
-    return ssl.cert_time_to_seconds(certificate["notAfter"]) - time.time()
-
-
 def caller_checked_protocol(trust_domain: str) -> type[H11Protocol]:
     """uvicorn's HTTP protocol, closed to any connection whose certificate does not name an allowed caller, or has
     expired. TLS checks the expiry only in a full handshake: resumed sessions and open connections outlive it."""
@@ -40,7 +39,8 @@ def caller_checked_protocol(trust_domain: str) -> type[H11Protocol]:
 
     class CallerCheckedProtocol(H11Protocol):
         caller_allowed = False
-        expiry: asyncio.TimerHandle | None = None
+        expires_at = 0.0
+        recheck: asyncio.TimerHandle | None = None
 
         def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
             super().connection_made(transport)
@@ -51,28 +51,32 @@ def caller_checked_protocol(trust_domain: str) -> type[H11Protocol]:
                 _log.warning("Refused a caller at %s: its certificate names %r", self.client, names)
                 transport.abort()
                 return
-            self._close_at_expiry(seconds_left(certificate))
+            self.expires_at = ssl.cert_time_to_seconds(certificate["notAfter"])
+            self._watch_expiry()
 
-        def _close_at_expiry(self, left: float) -> None:
-            if left > 0:
-                # Again at the end of the wait: the clock may have been set back meanwhile.
-                self.expiry = self.loop.call_later(left, self._check_expiry)
-                return
-            self.caller_allowed = False
-            _log.warning("Closed the connection from %s: its certificate has expired", self.client)
-            self.transport.abort()
+        def _watch_expiry(self) -> None:
+            if not self._cut_if_expired():
+                wait = min(self.expires_at - time.time(), RECHECK_S)
+                self.recheck = self.loop.call_later(wait, self._watch_expiry)
 
-        def _check_expiry(self) -> None:
-            self._close_at_expiry(seconds_left(self.transport.get_extra_info("peercert")))
+        def _cut_if_expired(self) -> bool:
+            if time.time() < self.expires_at:
+                return False
+            if self.caller_allowed:
+                self.caller_allowed = False
+                _log.warning("Closed the connection from %s: its certificate has expired", self.client)
+                self.transport.abort()
+            return True
 
         def connection_lost(self, exc: Exception | None) -> None:
-            if self.expiry is not None:
-                self.expiry.cancel()
+            if self.recheck is not None:
+                self.recheck.cancel()
             super().connection_lost(exc)
 
         def data_received(self, data: bytes) -> None:
-            # A request can arrive together with the certificate, before the abort takes effect.
-            if self.caller_allowed:
+            # A request can arrive together with the certificate, before the abort takes effect, or just after expiry,
+            # before the timer runs.
+            if self.caller_allowed and not self._cut_if_expired():
                 super().data_received(data)
 
     return CallerCheckedProtocol
