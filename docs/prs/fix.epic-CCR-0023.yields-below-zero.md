@@ -16,6 +16,11 @@ first), then yfinance-client-gw-py PR 3.
 - In the Development stack with real Yahoo data, all six series load: 1,758 `^IRX` sessions from 2 January 2020 to 30 December
   2026, the lowest value -0.235.
 
+## Review
+
+Reviewed by a separate agent, with nothing that must be fixed. Its points are optional.
+The set of yields is fixed in code, so another yield added in the settings needs a code change as well.
+
 ## Risk / rollback
 
 No stored data changes. Revert to roll back; yields already stored below zero would then fail to read, so delete
