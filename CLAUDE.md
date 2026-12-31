@@ -1,6 +1,6 @@
 # pricing-oracle-py — Claude instructions
 
-Pricing Oracle service. Python 3.13, uv, FastAPI, ruff, mypy strict, pytest. Repo epic
+Pricing Oracle service. Python 3.14.11+, uv, FastAPI, ruff, mypy strict, pytest. Repo epic
 code: PRO. Programme work uses the plan's epic (for example `epic-CCR-0023`).
 
 ## Rules
