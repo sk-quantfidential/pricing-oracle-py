@@ -18,6 +18,8 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.14-slim
+# uv checks the version in the build stage only, and this image is a separate download.
+RUN python -c "import sys; sys.exit(sys.version_info < (3, 14, 11))"
 RUN useradd --system --uid 10001 --home-dir /var/lib/app --create-home app \
     && install -d -o app -g app /var/lib/app/data
 COPY --from=build /app/.venv /app/.venv
